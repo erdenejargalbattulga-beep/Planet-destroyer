@@ -125,6 +125,7 @@ class PlayScene(Scene):
         self.dirty_at = 0.0
         self.fire_pending = False
         self.history: List[dict] = []
+        self.hit_target = False
         self.wait_time = 0.0
         self.keyrep = KeyRepeat()
         self.drag_start = None
@@ -411,7 +412,7 @@ class PlayScene(Scene):
                     ORBIT_SIZE[self.T] ** 3 / (G * BODIES[SUN].mass)))
                 pts += list(self.eph.positions(self.t_launch + np.linspace(0, ahead, 12))[:, self.T])
             # ...and where your last shot passed it, so the miss marker is in view.
-            if self.history:
+            if self.history and self.history[-1]["t0"] >= self.t_min:
                 pred = self.history[-1]["pred"]
                 if pred.kind != "hit" and math.isfinite(pred.t_closest):
                     pts += [pred.closest_pos, self.eph.positions(pred.t_closest)[self.T]]
@@ -675,7 +676,8 @@ class PlayScene(Scene):
             verb = {"destroyed": "destroyed", "knocked": "knocked out of orbit", "unbound": "flung away"}[events[i]]
             summary.append((f"Collateral: {BODIES[i].name} {verb}!", BAD))
         self.history.append({"n": self.shots_fired, "pred": pred, "lines": summary, "win": bool(win_kind),
-                             "t_end": t_out})
+                             "t_end": t_out, "t0": pred.params.t0})
+        self.hit_target = events.get(T) == "damaged"
         self.outcome_win = bool(win_kind)
         self.world_changed = changed
         self.last_launch = pred.params.t0
@@ -814,10 +816,18 @@ class PlayScene(Scene):
                 self.state = "result"
                 self.app.sounds.play("fail")
                 self._layout_overlay()
+            elif getattr(self, "hit_target", False):
+                # You hit it: the solar system carries on from here, with the
+                # damage and whatever the hit did to its orbit.  This is the new
+                # launch moment (misses from now on rewind to here).
+                self.t_min = self.world_t
+                self.t_launch = self.world_t
+                self._back_to_aim()
+                self._toast("Hit! The game carries on from here - this is your new launch moment.", 5)
             else:
-                # Every shot is fired from the same moment: the solar system goes
-                # back to how it was at launch (damage stays), shown as a quick
-                # rewind - so what you learned from this shot applies directly.
+                # A miss: the solar system goes back to how it was at launch
+                # (anything destroyed stays), shown as a quick rewind - so what
+                # you learned from this shot applies directly.
                 self._restore_world()
                 self.state = "rewind"
                 self.rewind = {"from": self.world_t, "to": self.last_launch, "age": 0.0, "dur": 1.4}
@@ -1278,6 +1288,8 @@ class PlayScene(Scene):
         target was when your shot passed closest."""
         ui, eph = self.app.ui, self.eph
         for h in self.history:
+            if h["t0"] < self.t_min:
+                continue                      # fired before a hit moved time on
             pred = h["pred"]
             self._draw_path(surf, pred, upto=h["t_end"], dim=0.55, color_a=(150, 160, 190),
                             color_b=(200, 150, 190), width=1)

@@ -69,9 +69,11 @@ Launch stations sit on circular orbits around the Sun; a shot's speed is
 measured relative to its launch site.  A station may not be closer to the
 target than 4 hitbox radii (the red no-launch zone).
 
-Every shot is fired from the same moment.  After a shot that doesn't win,
-time rewinds to your launch moment and every orbit is restored; only the
-damage (and anything destroyed) stays.  Earlier shots stay on the map.
+After a MISS, time rewinds to your launch moment and every orbit is
+restored (anything destroyed stays), so every correction is made from the
+same moment; earlier shots stay on the map.  After a HIT on the target the
+game carries on from there - the damage and any change to its orbit stay,
+and that moment becomes your new launch moment.
 
 
 SCORING
