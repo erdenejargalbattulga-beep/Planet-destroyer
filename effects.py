@@ -18,14 +18,20 @@ class Explosion:
     """Screen-space burst anchored to a world point that keeps moving
     (the centre of mass of the debris)."""
 
-    def __init__(self, ui: UI, color, big: bool = True, seed: int = 1):
+    # (particles, top speed px/s, longest life s, shockwave ring radius px)
+    SIZES = {"big": (320, 560, 2.8, 420), "medium": (200, 380, 1.9, 190), "small": (60, 180, 1.0, 0)}
+
+    def __init__(self, ui: UI, color, big=True, seed: int = 1):
+        """big: True / False, or one of "big", "medium", "small"."""
         rng = np.random.default_rng(seed)
-        n = 320 if big else 60
+        kind = big if isinstance(big, str) else ("big" if big else "small")
+        n, top, life, ring = self.SIZES[kind]
+        self.ring = ring
         ang = rng.uniform(0, 2 * math.pi, n)
-        spd = rng.uniform(40, 560 if big else 180, n) * ui.scale
+        spd = rng.uniform(40, top, n) * ui.scale
         self.v = np.stack([np.cos(ang), np.sin(ang)], 1) * spd[:, None]
         self.p = np.zeros((n, 2))
-        self.life = rng.uniform(0.8, 2.8 if big else 1.0, n)
+        self.life = rng.uniform(0.8, life, n)
         self.age = 0.0
         self.size = rng.uniform(1.0, 3.2, n) * ui.scale
         hot = np.array([[255, 250, 220], [255, 200, 90], [255, 120, 40]])
@@ -33,7 +39,7 @@ class Explosion:
         base = np.array(color, dtype=float)
         mix = rng.uniform(0, 1, n)[:, None]
         self.col = hot[pick] * (1 - mix * 0.6) + base * mix * 0.6
-        self.big = big
+        self.big = kind == "big"
         self.ui = ui
 
     @property
@@ -48,9 +54,10 @@ class Explosion:
     def draw(self, surf, anchor):
         ui = self.ui
         ax, ay = anchor
-        if self.big and self.age < 1.8:          # shockwave ring
-            f = self.age / 1.8
-            r = int(ui.px(10) + ui.px(420) * (1 - (1 - f) ** 2))
+        ring_t = 1.8 if self.big else 1.1
+        if self.ring and self.age < ring_t:      # shockwave ring
+            f = self.age / ring_t
+            r = int(ui.px(10) + ui.px(self.ring) * (1 - (1 - f) ** 2))
             col = lerp_color((255, 230, 180), BG, f)
             pygame.draw.circle(surf, col, (int(ax), int(ay)), r, max(1, ui.px(3 * (1 - f) + 1)))
         alive = self.age < self.life

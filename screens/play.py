@@ -607,7 +607,8 @@ class PlayScene(Scene):
                         dmg = pred.energy / U
                         eph.hp[b] = max(0.01, eph.hp[b] - dmg)
                         events[b] = "damaged"
-                        self._hit_effect(b, big=True)
+                        self._hit_effect(b, big=True, damage=dmg, pos=P[b], vel=v_cm,
+                                         toward=-pred.v_imp_vec)
                         summary.append((f"DIRECT HIT on {name} at {fmt_speed(pred.v_imp)}: {self._pct(dmg)} "
                                         f"damage. Integrity now {self._pct(eph.hp[b])}.", WARN))
                         summary.append(("Not enough energy to shatter it: go heavier or faster.", DIM))
@@ -627,7 +628,8 @@ class PlayScene(Scene):
                     else:
                         eph.hp[b] -= dmg
                         events[b] = "damaged"
-                        self._hit_effect(b, big=bull)
+                        self._hit_effect(b, big=bull, damage=dmg, pos=P[b], vel=V[b] + pred.flyby_kick,
+                                         toward=-pred.v_imp_vec)
                         H = hitbox_radius(R, b, b == T)
                         frac = pred.q / H
                         where = ("in the bullseye" if bull else "at the very edge" if frac > 0.93
@@ -807,6 +809,10 @@ class PlayScene(Scene):
         self.outcome_age += dt
         rate = 2 * DAY if self.T != MOON else 0.25 * DAY
         self.world_t += rate * dt * min(1.0, self.outcome_age / 1.5)
+        if getattr(self, "hit_target", False) and self.eph.alive[self.T]:
+            # Follow the wounded planet and its spray of chunks as they move on.
+            H = hitbox_radius(self.eph.radius[self.T], self.T, True)
+            self.cam.frame([self.eph.positions(self.world_t)[self.T]], min_half=0.5 * H)
         if self.outcome_age > 3.4:
             if self.outcome_win:
                 self.state = "result"
@@ -844,7 +850,9 @@ class PlayScene(Scene):
         for name in ("a0", "adot", "e0", "edot", "L0", "Ldot", "w0", "wdot", "t0", "dir", "mass", "radius"):
             getattr(eph, name)[:] = getattr(snap, name)
         eph.version += 1
-        self.debris = []          # wreckage of a collateral victim would rewind into a planet
+        # Wreckage made by the shot being undone would rewind into a planet; chunks
+        # from earlier hits (before the launch moment) stay.
+        self.debris = [d for d in self.debris if d.t_born <= self.last_launch]
         self.runaways = []
 
     def _back_to_aim(self):
@@ -1131,13 +1139,7 @@ class PlayScene(Scene):
         clip = surf.get_clip()
         surf.set_clip(self.cam.rect)
         self._draw_zones(surf)
-        for d in self.debris:
-            pts = self.cam.to_screen(d.r)
-            col = lerp_color(BG, d.color, 0.9)
-            w, h = surf.get_size()
-            for (x, y), s in zip(pts, d.size):
-                if -5 < x < w + 5 and -5 < y < h + 5:
-                    pygame.draw.circle(surf, col, (int(x), int(y)), max(1, int(s * ui.scale)))
+        self._draw_debris(surf)
         if self.knock is not None:
             self._draw_knock(surf)
         self._draw_runaways(surf)
@@ -1618,10 +1620,47 @@ class PlayScene(Scene):
         x = max(0.0, x) * 100
         return f"{x:.0f}%" if x >= 1 else f"{x:.2g}%"
 
-    def _hit_effect(self, b: int, big: bool):
-        ex = Explosion(self.app.ui, BODIES[b].color, big=False, seed=self.shots_fired + 7 * b)
+    def _draw_debris(self, surf):
+        """Chunks: white-hot when fresh, cooling to the planet's colour, each
+        with a short streak showing which way it is flying."""
+        ui = self.app.ui
+        w, h = surf.get_size()
+        now = time.monotonic()
+        for d in self.debris:
+            if d.t > self.world_t + 1.0 or d.t_born > self.world_t + 1.0:
+                continue
+            heat = max(0.0, 1.0 - (now - d.born) / 2.5)
+            col = lerp_color(lerp_color(BG, d.color, 0.95), (255, 236, 196), heat)
+            tail = lerp_color(BG, col, 0.55)
+            pts = self.cam.to_screen(d.r)
+            rel = (d.v - d.centre_v) * self.cam.scale * 0.6 * DAY      # streak: 0.6 days of motion
+            rel[:, 1] = -rel[:, 1]
+            L = np.hypot(*rel.T)
+            cap = ui.px(26)
+            rel *= np.minimum(1.0, cap / np.maximum(L, 1e-9))[:, None]
+            grow = 1.0 + 0.8 * heat
+            for (x, y), (dx, dy), s in zip(pts, rel, d.size):
+                if -30 < x < w + 30 and -30 < y < h + 30:
+                    if dx * dx + dy * dy > 4:
+                        pygame.draw.line(surf, tail, (int(x - dx), int(y - dy)), (int(x), int(y)), 1)
+                    pygame.draw.circle(surf, col, (int(x), int(y)), max(1, int(s * grow * ui.scale)))
+
+    def _hit_effect(self, b: int, big: bool, damage: float = 0.0, pos=None, vel=None, toward=None):
+        """A planet that survives a hit: impact burst, and a cloud of chunks
+        blasted off it (more damage, more chunks) that drift away for real."""
+        ex = Explosion(self.app.ui, BODIES[b].color, "medium", seed=self.shots_fired + 7 * b)
         self.effects.append((ex, lambda bb=b: self.eph.positions(self.world_t)[bb]))
-        self.cam.shake = self.app.ui.px(8 if big else 4)
+        if pos is not None and damage > 0:
+            self.debris.append(Debris.ejecta(self.eph, b, self.world_t, pos, vel,
+                                             toward if toward is not None else np.zeros(2), damage,
+                                             seed=31 * self.shots_fired + b))
+            self.debris = self.debris[-6:]              # keep the frame rate up
+            if b == self.T:
+                # Move in on the planet to watch the spray.
+                H = hitbox_radius(self.eph.radius[b], b, True)
+                self.cam.frame([pos], min_half=0.5 * H)
+        self.flash = max(self.flash, 0.45 if big else 0.2)
+        self.cam.shake = self.app.ui.px(10 if big else 6)
         self.app.sounds.play("thud")
 
     def _start_knockout(self, b, kind, t, old_rel, a_old, a_new, e_new, run, r_rel, v_rel):

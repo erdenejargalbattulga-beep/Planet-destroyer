@@ -1420,10 +1420,46 @@ class Debris:
         self.r = np.asarray(pos, dtype=float) + u * eph.radius[body] * rng.uniform(0.5, 1.5, n)[:, None]
         self.v = np.asarray(vel, dtype=float) + u * spd[:, None]
         self.t = float(t)
+        self.t_born = float(t)
         self.parent = BODIES[body].parent
         self.eph = eph
         self.color = BODIES[body].color
         self.size = rng.uniform(0.6, 1.8, n)
+        self.born = time.monotonic()          # wall-clock birth, for the white-hot glow
+        self.centre_v = np.asarray(vel, dtype=float).copy()
+
+    @classmethod
+    def ejecta(cls, eph: Ephemeris, body: int, t: float, pos, vel, toward, damage: float,
+               seed: int = 7) -> "Debris":
+        """Chunks blasted off a planet that survives a hit.
+
+        More damage, more chunks (60 + 260 x damage).  They leave from the hit
+        side in a cone around `toward` (back along the shot's path), with some
+        spray all round, at 1.05-2.5x the planet's escape speed - so they
+        escape.  Their speed is set to what they keep once clear of the
+        planet (v_inf^2 = v^2 - v_esc^2), so the planet's own gravity can be
+        left out of the integration."""
+        rng = np.random.default_rng(seed)
+        n = int(60 + 260 * min(1.0, max(0.0, damage)))
+        R = eph.radius[body]
+        v_esc = math.sqrt(2 * G * eph.mass[body] / R)
+        base = math.atan2(toward[1], toward[0]) if np.hypot(*toward) > 0 else 0.0
+        cone = rng.random(n) < 0.72
+        ang = np.where(cone, base + rng.normal(0, 0.55, n), rng.uniform(0, 2 * math.pi, n))
+        v0 = v_esc * rng.uniform(1.05, 2.5, n) ** 1.3
+        v_inf = np.sqrt(np.maximum(v0 * v0 - v_esc * v_esc, (0.15 * v_esc) ** 2))
+        u = np.stack([np.cos(ang), np.sin(ang)], axis=1)
+        d = cls.__new__(cls)
+        d.r = np.asarray(pos, dtype=float) + u * R * rng.uniform(1.5, 3.0, n)[:, None]
+        d.v = np.asarray(vel, dtype=float) + u * v_inf[:, None]
+        d.t = d.t_born = float(t)
+        d.parent = BODIES[body].parent
+        d.eph = eph
+        d.color = BODIES[body].color
+        d.size = rng.uniform(0.9, 2.4, n)
+        d.born = time.monotonic()
+        d.centre_v = np.asarray(vel, dtype=float).copy()
+        return d
 
     def _acc(self, t):
         a = -G * BODIES[SUN].mass * self.r / (np.hypot(*self.r.T) ** 3)[:, None]
