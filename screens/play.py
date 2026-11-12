@@ -1,0 +1,1859 @@
+"""The gameplay screen: aim, fire, watch, learn from the miss.
+"""
+from __future__ import annotations
+
+import math
+import time
+from datetime import datetime
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+import pygame
+
+from physics import (
+    AU,
+    BODIES,
+    BULLSEYE,
+    DAY,
+    Debris,
+    EARTH,
+    EPOCH_T,
+    Ephemeris,
+    Flight,
+    G,
+    LAUNCH_ALTITUDE,
+    MOON,
+    N_BODIES,
+    ORBIT_SIZE,
+    Prediction,
+    PreviewTrack,
+    Runaway,
+    SCORE_MIN_SPEED,
+    SUN,
+    ShotParams,
+    YEAR,
+    binding_energy,
+    date_to_t,
+    hermite,
+    hitbox_radius,
+    launch_states,
+    level_score,
+    no_launch_radius,
+    prograde_angle,
+    slug_radius,
+    station_velocity,
+)
+from levels import (
+    COMPUTE_BUDGET,
+    LEVELS,
+    MASS_RANGE,
+    MAX_WAIT,
+    PREVIEW_FRACTION,
+    SHOTS_PER_LEVEL,
+    SPEED_RANGE,
+    stars_for,
+)
+from ui import (
+    ACCENT,
+    BAD,
+    BG,
+    Button,
+    Camera,
+    DIM,
+    Dial,
+    FAINT,
+    GOLD,
+    GOOD,
+    KeyRepeat,
+    MASS_REFS,
+    PANEL,
+    PANEL_EDGE,
+    SI_MASS,
+    SI_SPEED,
+    SPEED_REFS,
+    Slider,
+    TEXT,
+    TRAJ_A,
+    TRAJ_B,
+    TextField,
+    WARN,
+    body_px,
+    draw_polyline,
+    draw_stars,
+    fmt_date,
+    fmt_dist,
+    fmt_energy,
+    fmt_mass,
+    fmt_span,
+    fmt_speed,
+    lerp_color,
+    parse_quantity,
+    parse_ref,
+    pick_unit,
+)
+from effects import Banner, Explosion
+from screens.base import Scene
+
+
+class PlayScene(Scene):
+    """One level: choose a launch site, aim by hand, fire, learn from the miss."""
+
+    def __init__(self, app, level_index: int):
+        super().__init__(app)
+        self.level_index = level_index
+        self.level = LEVELS[level_index]
+        self.T = self.level.target
+        self.eph = Ephemeris()
+        self.U0 = binding_energy(self.eph.mass[self.T], self.eph.radius[self.T])
+        self.cam = Camera(app.screen.get_rect())
+        self.t_min = EPOCH_T                  # earliest launch date (now)
+        self.t_launch = EPOCH_T
+        self.angle = 0.0                      # radians from the site's prograde
+        self.speed = self.level.speed
+        self.mass = 1e20
+        self.speed_unit = pick_unit(self.speed, SPEED_REFS).key
+        self.mass_unit = pick_unit(self.mass, MASS_REFS).key
+        self.site: Optional[np.ndarray] = None   # None = Earth; else a station position
+        self.placing = False
+        self.shots_left = SHOTS_PER_LEVEL
+        self.shots_fired = 0
+        self.energy_spent = 0.0               # launch energy of every shot fired so far
+        self.state = "aim"                    # aim | flight | outcome | knockout | result
+        self.pred: Optional[Prediction] = None          # the full (hidden) flight
+        self.preview_shown: Optional[PreviewTrack] = None   # tracking line on screen
+        self.preview_job: Optional[PreviewTrack] = None     # tracking line being computed
+        self.dirty_at = 0.0
+        self.fire_pending = False
+        self.history: List[dict] = []
+        self.wait_time = 0.0
+        self.keyrep = KeyRepeat()
+        self.drag_start = None
+        self.dragging = False
+        self.banner: Optional[Banner] = None
+        self.effects: List[Tuple[Explosion, Callable[[], np.ndarray]]] = []
+        self.debris: List[Debris] = []
+        self.runaways: List[Runaway] = []
+        self.knock: Optional[dict] = None
+        self.pull_mask: Optional[np.ndarray] = None
+        self.pull_dom = -1
+        self.rewind: Optional[dict] = None
+        self.flash = 0.0
+        self.result = None
+        self.result_rate = 1.5 * DAY
+        self.paused = False
+        self.toast = ("", 0.0)
+        self.world_t = self.t_launch
+        self.overlay_buttons: List[Button] = []
+        self.focus: Optional[TextField] = None
+        self.outcome_win = False
+        self._make_widgets()
+        self.layout()
+        self.view_overview(snap=True)
+        self._invalidate()
+
+    # ----------------------------------------------------------- widgets
+
+    def _make_widgets(self):
+        app = self.app
+        self.speed_slider = Slider(*SPEED_RANGE, self.speed, self._set_speed)
+        self.mass_slider = Slider(*MASS_RANGE, self.mass, self._set_mass)
+        self.dial = Dial(self._set_world_angle)
+        self.f_speed = TextField(lambda: fmt_speed(self.speed, 5, self.speed_unit), self._type_speed)
+        self.f_mass = TextField(lambda: fmt_mass(self.mass, 5, self.mass_unit), self._type_mass)
+        self.f_angle = TextField(lambda: f"{math.degrees(self.angle):+.4f} deg", self._type_angle)
+        self.f_date = TextField(lambda: fmt_date(self.t_launch), self._type_date)
+        self.fields = [self.f_speed, self.f_mass, self.f_angle, self.f_date]
+        self.btn_date = [Button("-30d", lambda: self._shift_date(-30 * DAY), size="small"),
+                         Button("-1d", lambda: self._shift_date(-DAY), size="small"),
+                         Button("+1d", lambda: self._shift_date(DAY), size="small"),
+                         Button("+30d", lambda: self._shift_date(30 * DAY), size="small")]
+        self.btn_wait = Button("WAIT", lambda: None, size="small", hint="hold W", hold=True)
+        self.btn_earth = Button("EARTH", self.use_earth, "normal", hint="E", size="small")
+        self.btn_station = Button("STATION", self.start_placing, "normal", hint="P", size="small")
+        self.btn_fire = Button("FIRE", self.fire, "fire", hint="Space", size="h2")
+        self.btn_menu = Button("MENU", self.open_pause, "ghost", hint="Esc", size="small")
+        self.btn_help = Button("HELP", app.show_help, "ghost", hint="H", size="small")
+        self.widgets = ([self.speed_slider, self.mass_slider, self.dial, self.btn_wait,
+                         self.btn_earth, self.btn_station, self.btn_fire] + self.btn_date)
+
+    def layout(self):
+        ui = self.app.ui
+        r = self.app.screen.get_rect()
+        self.top_h = ui.px(50)
+        pw = min(ui.px(380), r.w // 3)
+        self.panel = pygame.Rect(r.w - pw - ui.px(10), self.top_h + ui.px(8), pw,
+                                 r.h - self.top_h - ui.px(18))
+        self.cam.rect = pygame.Rect(0, self.top_h, self.panel.x - ui.px(6), r.h - self.top_h)
+        self.btn_menu.rect = pygame.Rect(ui.px(10), ui.px(9), ui.px(98), ui.px(32))
+        self.btn_help.rect = pygame.Rect(ui.px(114), ui.px(9), ui.px(90), ui.px(32))
+        p = self.panel.inflate(-ui.px(32), 0)
+        x, w = p.x, p.w
+        fw = int(w * 0.5)                       # width of the typed-value boxes
+        fh = ui.px(26)
+        # Natural heights; on short windows the gaps shrink, then the dial.
+        avail = self.panel.h - ui.px(20)
+        fixed = ui.px(70 + 56 + 16 + 62 + 62 + 34 + 58 + 18 + 70 + 52)
+        n_gaps = 8
+        dial, gap = ui.px(96), ui.px(12)
+        need = fixed + dial + n_gaps * gap
+        if need > avail:
+            gap = max(ui.px(3), (avail - fixed - dial) // n_gaps)
+            need = fixed + dial + n_gaps * gap
+        if need > avail:
+            dial = max(ui.px(60), dial - (need - avail))
+        y = self.panel.y + ui.px(12)
+        self.y_target = y
+        y += ui.px(70) + gap
+        self.y_site = y
+        half = (w - ui.px(8)) // 2
+        self.btn_earth.rect = pygame.Rect(x, y + ui.px(18), half, ui.px(28))
+        self.btn_station.rect = pygame.Rect(x + half + ui.px(8), y + ui.px(18), half, ui.px(28))
+        self.y_site_status = y + ui.px(50)
+        y += ui.px(56) + gap
+        self.y_shot = y
+        y += ui.px(16) + gap // 2
+        self.y_speed = y
+        self.f_speed.rect = pygame.Rect(p.right - fw, y - ui.px(3), fw, fh)
+        self.speed_slider.rect = pygame.Rect(x, y + ui.px(30), w, ui.px(12))
+        y += ui.px(62) + gap
+        self.y_mass = y
+        self.f_mass.rect = pygame.Rect(p.right - fw, y - ui.px(3), fw, fh)
+        self.mass_slider.rect = pygame.Rect(x, y + ui.px(30), w, ui.px(12))
+        y += ui.px(62) + gap
+        self.y_dir = y
+        self.dial.rect = pygame.Rect(x + ui.px(14), y + ui.px(34), dial, dial)
+        self.f_angle.rect = pygame.Rect(p.right - fw, y - ui.px(3), fw, fh)
+        y += ui.px(34) + dial + gap
+        self.y_date = y
+        self.f_date.rect = pygame.Rect(p.right - fw, y - ui.px(3), fw, fh)
+        bw = (w - ui.px(4) * 5) // 6
+        yy = y + ui.px(30)
+        for k, b in enumerate(self.btn_date):
+            b.rect = pygame.Rect(x + k * (bw + ui.px(4)), yy, bw, ui.px(28))
+        self.btn_wait.rect = pygame.Rect(x + 4 * (bw + ui.px(4)), yy, bw * 2 + ui.px(4), ui.px(28))
+        y += ui.px(58) + gap
+        self.y_last = y
+        self.btn_fire.rect = pygame.Rect(x, self.panel.bottom - ui.px(58), w, ui.px(48))
+        self._layout_overlay()
+
+    # ----------------------------------------------------------- parameters
+
+    def _params(self) -> ShotParams:
+        site = None if self.site is None else (float(self.site[0]), float(self.site[1]))
+        return ShotParams(self.t_launch, self.angle, self.speed, self.mass, site)
+
+    def _invalidate(self):
+        """The shot changed: the full flight must be recomputed.  The tracking
+        line on screen stays until its replacement is ready."""
+        self.pred = None
+        self.dirty_at = time.monotonic()
+
+    def _set_speed(self, v):
+        v = float(min(max(v, SPEED_RANGE[0]), SPEED_RANGE[1]))
+        if v != self.speed:
+            self.speed = v
+            self.speed_slider.value = v
+            self.speed_unit = pick_unit(v, SPEED_REFS, self.speed_unit).key
+            self._invalidate()
+
+    def _set_mass(self, m):
+        m = float(min(max(m, MASS_RANGE[0]), MASS_RANGE[1]))
+        if m != self.mass:
+            self.mass = m
+            self.mass_slider.value = m
+            self.mass_unit = pick_unit(m, MASS_REFS, self.mass_unit).key
+            self._invalidate()
+
+    def _set_angle(self, a):
+        a = (a + math.pi) % (2 * math.pi) - math.pi
+        if a != self.angle:
+            self.angle = a
+            self._invalidate()
+
+    def _set_world_angle(self, world):
+        self._set_angle(world - prograde_angle(self.eph, self.t_launch, self.site))
+
+    def _set_date(self, t):
+        t = min(max(t, self.t_min), self.t_min + MAX_WAIT)
+        if t != self.t_launch:
+            self.t_launch = t
+            self._invalidate()
+
+    def _shift_date(self, dt):
+        self._set_date(self.t_launch + dt)
+
+    # Typed values -------------------------------------------------------
+
+    def _type_speed(self, text: str) -> Optional[str]:
+        v, unit = parse_ref(text, SPEED_REFS, self.speed_unit, SI_SPEED)
+        if v is None:
+            return "Speed: e.g. 2 (in the unit shown), 1.5 x ISS, 0.8 x earth, 3 bullets"
+        if not SPEED_RANGE[0] <= v <= SPEED_RANGE[1]:
+            return (f"Speed must be between {fmt_speed(SPEED_RANGE[0])} "
+                    f"and {fmt_speed(SPEED_RANGE[1])}")
+        self.speed_unit = unit
+        self._set_speed(v)
+        return None
+
+    def _type_mass(self, text: str) -> Optional[str]:
+        m, unit = parse_ref(text, MASS_REFS, self.mass_unit, SI_MASS)
+        if m is None:
+            return "Mass: e.g. 2 (in the unit shown), 0.5 moons, 3 mars, 0.01 jupiter, 40 oceans"
+        if not MASS_RANGE[0] <= m <= MASS_RANGE[1]:
+            return f"Mass must be between {fmt_mass(MASS_RANGE[0])} and {fmt_mass(MASS_RANGE[1])}"
+        self.mass_unit = unit
+        self._set_mass(m)
+        return None
+
+    def _type_angle(self, text: str) -> Optional[str]:
+        v = parse_quantity(text, {"": 1.0, "deg": 1.0, "d": 1.0, "o": 1.0}, "deg")
+        if v is None:
+            return "Direction: degrees from prograde, e.g. -37.125"
+        self._set_angle(math.radians(v))
+        return None
+
+    def _type_date(self, text: str) -> Optional[str]:
+        text = text.strip()
+        try:
+            if "-" in text[1:]:
+                t = date_to_t(datetime.strptime(text, "%Y-%m-%d"))
+            else:
+                t = self.t_min + float(text.lstrip("+").rstrip("dD ").strip()) * DAY
+        except (ValueError, OverflowError):
+            return "Date: YYYY-MM-DD, or +days after the earliest date"
+        if t < self.t_min - 1:
+            return f"Earliest launch is {fmt_date(self.t_min)}"
+        self._set_date(t)
+        return None
+
+    # Launch site ----------------------------------------------------------
+
+    def use_earth(self):
+        if self.state == "aim":
+            self.placing = False
+            if self.site is not None:
+                self.site = None
+                self._invalidate()
+
+    def start_placing(self):
+        if self.state == "aim":
+            self.placing = not self.placing
+            if self.placing:
+                self._toast("Click the map to place the launch station (outside the red zone).", 4)
+                if self.eph.alive[self.T] and self.T != MOON:
+                    P = self.eph.positions(self.t_launch)
+                    zone = no_launch_radius(self.eph.radius[self.T], self.T)
+                    self.cam.frame([P[self.T] - 2.2 * zone, P[self.T] + 2.2 * zone])
+
+    def station_problem(self, pos, t=None) -> Optional[str]:
+        """Why a station can't be at pos at time t (None if it can)."""
+        t = self.t_launch if t is None else t
+        P = self.eph.positions(t)
+        if float(np.hypot(*pos)) < 0.05 * AU:
+            return "Too close to the Sun."
+        if self.eph.alive[self.T]:
+            zone = no_launch_radius(self.eph.radius[self.T], self.T)
+            if float(np.hypot(*(pos - P[self.T]))) < zone:
+                return f"Inside {BODIES[self.T].name}'s no-launch zone ({fmt_dist(zone)})."
+        for b in range(1, N_BODIES):
+            if self.eph.alive[b] and float(np.hypot(*(pos - P[b]))) < 2 * hitbox_radius(self.eph.radius[b], b, b == self.T):
+                return f"Too close to {BODIES[b].name}."
+        return None
+
+    def place_station(self, pos):
+        why = self.station_problem(pos)
+        if why:
+            self._toast(why + " Pick another spot.", 3)
+            self.app.sounds.play("fail")
+            return
+        self.site = np.asarray(pos, dtype=float)
+        self.placing = False
+        self._invalidate()
+        self.app.sounds.play("click")
+
+    def escape_speed(self) -> float:
+        rs = slug_radius(self.mass)
+        return math.sqrt(2 * G * (self.eph.mass[EARTH] + self.mass) /
+                         (self.eph.radius[EARTH] + LAUNCH_ALTITUDE + rs))
+
+    def site_pos(self, t=None) -> np.ndarray:
+        if self.site is not None:
+            return self.site
+        return self.eph.positions(self.t_launch if t is None else t)[EARTH]
+
+    # ----------------------------------------------------------- actions
+
+    def fire(self):
+        if self.state != "aim":
+            return
+        if self.focus is not None:
+            self._commit_focus()
+        if self.site is not None:
+            why = self.station_problem(self.site)
+            if why:
+                self._toast(f"Can't fire from here: {why}", 4)
+                return
+        if self.pred is None or not self.pred.done:
+            self.fire_pending = True
+            if self.pred is None:
+                self.pred = Prediction(self.eph, self.T, self._params(), self.level.horizon)
+            return
+        self._start_flight()
+
+    def view_overview(self, snap=False):
+        P = self.eph.positions(self.t_launch)
+        pts = [P[SUN], self.site_pos()]
+        if self.eph.alive[self.T]:
+            pts.append(P[self.T])
+            if self.T != MOON:
+                # Also where the target is heading over the next while.
+                ahead = min(self.level.horizon, 0.25 * 2 * math.pi * math.sqrt(
+                    ORBIT_SIZE[self.T] ** 3 / (G * BODIES[SUN].mass)))
+                pts += list(self.eph.positions(self.t_launch + np.linspace(0, ahead, 12))[:, self.T])
+            # ...and where your last shot passed it, so the miss marker is in view.
+            if self.history:
+                pred = self.history[-1]["pred"]
+                if pred.kind != "hit" and math.isfinite(pred.t_closest):
+                    pts += [pred.closest_pos, self.eph.positions(pred.t_closest)[self.T]]
+        if self.T == MOON and self.site is None:
+            self.cam.frame([P[EARTH] - 4.3e8, P[EARTH] + 4.3e8], snap=snap)
+        else:
+            self.cam.frame(pts, margin=0.1, snap=snap)
+
+    def view_body(self, b, half):
+        P = self.eph.positions(self.world_t)
+        self.cam.frame([P[b]], min_half=half)
+
+    # ----------------------------------------------------------- flight
+
+    def _pulled_bodies(self, pred: Prediction) -> np.ndarray:
+        """Bodies the shot really moves (the ones _resolve will apply its
+        gravity to): a 0/1 mask over bodies."""
+        t_end = pred.t_out
+        _, V = self.eph.state(t_end)
+        kick = pred.kick_at(t_end)
+        mask = np.zeros(N_BODIES)
+        for i in range(1, N_BODIES):
+            if i == EARTH or not self.eph.alive[i]:
+                continue
+            parent = BODIES[i].parent
+            if (i == pred.hit_body or float(np.hypot(*kick[i]))
+                    >= 0.01 * float(np.hypot(*(V[i] - V[parent])))):
+                mask[i] = 1.0
+        return mask
+
+    def flight_offsets(self) -> Optional[np.ndarray]:
+        """During the flight: how far each body has been pulled so far."""
+        if self.state != "flight" or self.pull_mask is None or not self.pull_mask.any():
+            return None
+        return self.flight_pred.displacement(self.flight_t) * self.pull_mask[:, None]
+
+    def shot_shift(self, t: float) -> np.ndarray:
+        """The shot is integrated relative to the body it is dealing with;
+        when that body is being pulled, the shot moves with it."""
+        if self.pull_dom < 0:
+            return np.zeros(2)
+        return self.flight_pred.displacement(t)[self.pull_dom]
+
+    def _start_flight(self):
+        pred = self.pred
+        self.eph_before = self.eph.copy()
+        self.pull_mask = self._pulled_bodies(pred)
+        mags = np.hypot(*pred.displacement(pred.t_out).T) * self.pull_mask
+        self.pull_dom = int(np.argmax(mags)) if mags.max() > 0 else -1
+        self.fire_pending = False
+        self.placing = False
+        self.shots_left -= 1
+        self.shots_fired += 1
+        self.energy_spent += 0.5 * pred.params.mass * max(pred.params.speed, SCORE_MIN_SPEED) ** 2
+        self.flight_pred = pred
+        eph, T = self.eph, self.T
+        ts, rs, vs = pred.path()
+        t0, t_end = float(ts[0]), max(float(pred.t_play_end), float(ts[0]) + 60.0)
+        self.flight_t0, self.flight_t1 = t0, t_end
+        # Playback at an even pace, so you can follow it; only the final
+        # approach (the last few hitbox-widths) is slowed down and zoomed.
+        body = pred.hit_body if pred.hit_body >= 0 and pred.hit_body not in (SUN, EARTH) else T
+        H = hitbox_radius(eph.radius[body], body, body == T) if eph.alive[body] else AU
+        if pred.kind in ("hit", "other"):
+            t_enc = pred.t_hit
+        elif math.isfinite(pred.t_closest) and pred.closest < 6 * H:
+            t_enc = pred.t_closest
+        else:
+            t_enc = None
+        self.flight_focus = body if t_enc is not None and eph.alive[body] else -1
+        segs = [(t0, t_end, 5.5)]
+        if t_enc is not None:
+            sel = ts <= t_enc
+            t_app = t0
+            if sel.sum() > 1 and eph.alive[body]:
+                d = np.hypot(*(rs[sel] - eph.positions(ts[sel])[:, body]).T)
+                far = np.flatnonzero(d > 5 * H)
+                if far.size:
+                    t_app = float(ts[sel][far[-1]])
+            if t_app - t0 > 0.05 * (t_end - t0):
+                segs = [(t0, t_app, 4.5), (t_app, t_end, 2.6)]
+        self.segments = [(a, b, d) for a, b, d in segs if b - a > 1.0] or [(t0, t_end, 4.0)]
+        self.play_seg = 0
+        self.play_age = 0.0
+        self.flight_t = t0
+        self.state = "flight"
+        # One steady camera for the cruise: launch site, the whole shot path
+        # and the target's path over the same time.
+        tt = np.linspace(t0, t_end, 60)
+        shown = rs[ts <= t_end + 1.0]                    # only the part you will watch
+        pts = [shown[:: max(1, len(shown) // 120)], [self.site_pos(t0)]]
+        if eph.alive[T]:
+            pts.append(eph.positions(tt)[:, T])
+        self.cam.frame(np.vstack(pts), margin=0.08)
+        self.app.sounds.play("launch")
+        self.cam.shake = self.app.ui.px(3)
+
+    def _flight_update(self, dt):
+        keys = pygame.key.get_pressed()
+        mult = 4.0 if (keys[pygame.K_SPACE] or keys[pygame.K_RSHIFT] or keys[pygame.K_LSHIFT]) else 1.0
+        self.play_age += dt * mult
+        while self.play_seg < len(self.segments):
+            a, b, d = self.segments[self.play_seg]
+            if self.play_age < d:
+                self.flight_t = a + (b - a) * (self.play_age / d)
+                break
+            self.play_age -= d
+            self.play_seg += 1
+        else:
+            self.flight_t = self.segments[-1][1]
+            self._resolve()
+            return
+        self.world_t = self.flight_t
+        if self.play_seg == len(self.segments) - 1 and len(self.segments) > 1 and self.flight_focus >= 0:
+            # The encounter: zoom in on the target and the shot.
+            pred = self.flight_pred
+            p = pred.position(self.flight_t) + self.shot_shift(self.flight_t)
+            P = self.eph.positions(self.flight_t)
+            off = self.flight_offsets()
+            if off is not None:
+                P = P + off
+            f = self.flight_focus
+            self.cam.frame([P[f], p], margin=0.15, min_half=1.6 * hitbox_radius(self.eph.radius[f], f, f == self.T))
+
+    def skip_flight(self):
+        if self.state == "flight":
+            self.flight_t = self.segments[-1][1]
+            self.play_seg = len(self.segments)
+            self.world_t = self.flight_t
+            self._resolve()
+        elif self.state == "knockout":
+            self.knock["age"] = self.knock["dur"]
+
+    # ----------------------------------------------------------- outcome
+
+    def _resolve(self):
+        """Apply the shot's consequences.
+
+        1. What it struck.  A DEAD-ON hit (the real planet) shatters it if the
+           impact energy beats its remaining integrity, otherwise the planet
+           swallows the shot (its momentum and mass) and takes damage.  A
+           GRAZE (inside the hitbox, but swinging past) gives the planet the
+           flyby's gravitational kick; if that does not knock it out of
+           orbit, it takes partial damage instead.
+        2. The shot's gravity tugged on everything else it passed.
+        3. A target that is shattered, knocked out of orbit or flung away
+           means you win.
+        """
+        pred, eph, T = self.flight_pred, self.eph, self.T
+        self.state = "outcome"
+        self.outcome_age = 0.0
+        hit = pred.kind in ("hit", "other")
+        t_out = pred.t_hit if hit else pred.t_play_end
+        self.world_t = t_out
+        P, V = eph.state(t_out)
+        if self.pull_mask is not None:                 # where the shot's gravity dragged them
+            P = P + pred.displacement(t_out) * self.pull_mask[:, None]
+        m = pred.params.mass
+        kick = pred.kick_at(t_out).copy()              # what it had given them by then
+        events: Dict[int, str] = {}
+        b = pred.hit_body
+        summary: List[Tuple[str, tuple]] = []
+        title, title_color = "MISSED", WARN
+
+        # 1. What it struck.
+        if hit and b == SUN:
+            summary.append(("Plunged into the Sun.", WARN))
+            title = "BURNED UP"
+            self.app.sounds.play("thud")
+        elif hit and b == EARTH:
+            summary.append(("Fell back to Earth: launch faster than the escape speed.", WARN))
+            title = "FELL BACK"
+            self.app.sounds.play("thud")
+        elif hit:
+            M, R = eph.mass[b], eph.radius[b]
+            U = binding_energy(M, R)
+            name = BODIES[b].name
+            kick[b] = 0.0
+            if pred.zone == "direct":
+                # It really struck the planet: shatter it, or it swallows the shot.
+                v_shot = V[b] + pred.v_imp_vec
+                v_cm = (M * V[b] + m * v_shot) / (M + m)
+                if pred.energy >= eph.hp[b] * U:
+                    self._destroy(b, t_out, P[b], v_cm, pred.energy - eph.hp[b] * U, M + m)
+                    events[b] = "destroyed"
+                else:
+                    eph.add_mass(b, m, slug_radius(m))
+                    status = self._move_body(b, t_out, P, V, v_cm)
+                    if status:
+                        events[b] = status
+                    else:
+                        dmg = pred.energy / U
+                        eph.hp[b] = max(0.01, eph.hp[b] - dmg)
+                        events[b] = "damaged"
+                        self._hit_effect(b, big=True)
+                        summary.append((f"DIRECT HIT on {name} at {fmt_speed(pred.v_imp)}: {self._pct(dmg)} "
+                                        f"damage. Integrity now {self._pct(eph.hp[b])}.", WARN))
+                        summary.append(("Not enough energy to shatter it: go heavier or faster.", DIM))
+                        title = "DIRECT HIT"
+            else:
+                # Inside the hitbox.  First the flyby's gravity: does it throw the
+                # planet out of orbit?  If not, the hit does damage.
+                status = self._move_body(b, t_out, P, V, V[b] + pred.flyby_kick)
+                if status:
+                    events[b] = status
+                else:
+                    bull = pred.zone == "bullseye"
+                    dmg = min(pred.energy / U, 1.0) * pred.graze_factor if not bull else pred.energy / U
+                    if dmg >= eph.hp[b] - 1e-9:
+                        self._destroy(b, t_out, P[b], V[b], max(0.0, pred.energy - eph.hp[b] * U), M)
+                        events[b] = "destroyed"
+                    else:
+                        eph.hp[b] -= dmg
+                        events[b] = "damaged"
+                        self._hit_effect(b, big=bull)
+                        H = hitbox_radius(R, b, b == T)
+                        frac = pred.q / H
+                        where = ("in the bullseye" if bull else "at the very edge" if frac > 0.93
+                                 else f"{frac:.0%} of the way out from the centre")
+                        summary.append((f"HIT {name} {where}: {self._pct(dmg)} damage. "
+                                        f"Integrity now {self._pct(eph.hp[b])}.", WARN))
+                        summary.append(("Not enough energy: go heavier or faster." if bull else
+                                        "Closer to the centre does more damage; the bullseye does full damage.",
+                                        DIM))
+                        title = "BULLSEYE" if bull else "HIT"
+
+        # 2. The shot's gravity tugged on everything it passed.  Tugs under 1%
+        #    of a body's orbital speed are left out (they cannot knock anything
+        #    out of orbit, and this way a clean miss leaves the solar system as
+        #    it was).
+        changed = bool(events)
+        for i in range(1, N_BODIES):
+            if i == EARTH or i in events or not eph.alive[i]:
+                continue
+            parent = BODIES[i].parent
+            if float(np.hypot(*kick[i])) < 0.01 * float(np.hypot(*(V[i] - V[parent]))):
+                continue
+            changed = True
+            status = self._move_body(i, t_out, P, V, V[i] + kick[i])
+            if status:
+                events[i] = status
+
+        # 3. What it means.
+        win_kind = events.get(T) if events.get(T) in ("destroyed", "knocked", "unbound") else None
+        if not win_kind:
+            if events.get(T) == "damaged":
+                title_color = WARN
+            elif not hit and pred.kind == "escaped":
+                summary += self._miss_lines(pred)
+                summary.append(("Then it left the solar system.", DIM))
+            elif not hit or b != T:
+                if hit and b not in (SUN, EARTH):
+                    summary.insert(0, (f"Your shot hit {BODIES[b].name} on the way.", WARN))
+                    title = "WRONG PLANET"
+                summary += self._miss_lines(pred)
+        if not hit and math.isfinite(pred.t_closest) and eph.alive[T]:
+            self.cam.frame([pred.closest_pos, eph.positions(pred.t_closest)[T]], margin=0.25,
+                           min_half=2 * hitbox_radius(eph.radius[T], T))
+        collateral = [i for i, k in events.items() if i != T and k in ("destroyed", "knocked", "unbound")]
+        for i in collateral:
+            verb = {"destroyed": "destroyed", "knocked": "knocked out of orbit", "unbound": "flung away"}[events[i]]
+            summary.append((f"Collateral: {BODIES[i].name} {verb}!", BAD))
+        self.history.append({"n": self.shots_fired, "pred": pred, "lines": summary, "win": bool(win_kind),
+                             "t_end": t_out})
+        self.outcome_win = bool(win_kind)
+        self.world_changed = changed
+        self.last_launch = pred.params.t0
+        if win_kind:
+            self._win(pred, win_kind)
+            return
+        if collateral and title == "MISSED":
+            title, title_color = "WRONG TARGET", BAD
+        sub = ""
+        if events.get(T) == "damaged":
+            sub = f"{BODIES[T].name} integrity {self._pct(eph.hp[T])}"
+        elif summary and len(summary[0][0]) < 70:
+            sub = summary[0][0]
+        self.banner = Banner(title, sub, title_color)
+        if not (hit and b not in (SUN, EARTH)):
+            self.app.sounds.play("fail")
+
+    def _move_body(self, b: int, t: float, P, V, v_new) -> Optional[str]:
+        """Give body b velocity v_new at time t.  Returns "knocked" or
+        "unbound" if that throws it out of its orbit (None if the orbit
+        merely shifts).  A target knocked out gets the knock-out cinematic."""
+        eph = self.eph
+        parent = BODIES[b].parent
+        r_rel, v_rel = P[b] - P[parent], v_new - V[parent]
+        status, a_old, a_new, e_new = eph.orbit_change(b, t, r_rel, v_rel)
+        old_rel = eph.orbit_polyline(b, t, 360) if status != "kept" else None
+        if status == "unbound" or not eph.set_orbit_from_state(b, t, r_rel, v_rel):
+            run = Runaway(eph, b, t, P[b], v_new)
+            eph.destroy(b)
+            self.runaways.append(run)
+            ex = Explosion(self.app.ui, BODIES[b].color, big=False, seed=b + 3)
+            self.effects.append((ex, lambda rr=run: rr.r.copy()))
+            if b == self.T:
+                self._start_knockout(b, "unbound", t, old_rel, a_old, a_new, e_new, run, r_rel, v_rel)
+            return "unbound"
+        if status == "knocked":
+            if b == self.T:
+                self._start_knockout(b, "knocked", t, old_rel, a_old, a_new, e_new, None, r_rel, v_rel)
+            else:
+                ex = Explosion(self.app.ui, BODIES[b].color, big=False, seed=b + 5)
+                self.effects.append((ex, lambda bb=b: self.eph.positions(self.world_t)[bb]))
+            return "knocked"
+        return None
+
+    def _miss_lines(self, pred: Prediction) -> List[Tuple[str, tuple]]:
+        """Where the shot went relative to the target: the information you
+        need to correct the next one."""
+        eph, T = self.eph, self.T
+        if not eph.alive[T] or not math.isfinite(pred.t_closest):
+            return [("Never came near the target.", DIM)]
+        P, V = eph.state(pred.t_closest)
+        parent = BODIES[T].parent
+        d = pred.closest_pos - P[T]
+        dist = float(np.hypot(*d))
+        hb = hitbox_radius(eph.radius[T], T)
+        rp = P[T] - P[parent]
+        vp = V[T] - V[parent]
+        radial = float(d @ rp) / float(np.hypot(*rp))
+        along = float(d @ vp) / float(np.hypot(*vp))
+        if pred.t_closest - pred.params.t0 < 0.01 * max(pred.t_play_end - pred.params.t0, 1.0):
+            return [(f"Went the wrong way: it was never closer to {BODIES[T].name} than at launch "
+                     f"({fmt_dist(dist)}).", TEXT)]
+        lines = [(f"Missed {BODIES[T].name} by {fmt_dist(dist)} ({dist / hb:,.1f} hitboxes),", TEXT),
+                 (f"{fmt_dist(abs(radial))} {'outside' if radial > 0 else 'inside'} its orbit, "
+                  f"{fmt_dist(abs(along))} {'ahead of' if along > 0 else 'behind'} it,", DIM),
+                 (f"{fmt_span(pred.t_closest - pred.params.t0)} after launch.", DIM)]
+        if abs(along) >= abs(radial):
+            hint = ("You were late (it had already passed): aim further along its arrows, or launch faster."
+                    if along < 0 else
+                    "You were early (it hadn't arrived yet): aim less far ahead, or launch slower.")
+        else:
+            hint = ("You passed outside its orbit: aim more toward the Sun." if radial > 0 else
+                    "You passed inside its orbit: aim more away from the Sun, or launch faster.")
+        lines.append((hint, ACCENT))
+        return lines
+
+    def _destroy(self, b, t, pos, v_cm, excess, mass):
+        eph = self.eph
+        R = eph.radius[b]
+        eph.hp[b] = 0.0
+        v_spread = math.sqrt(2 * G * mass / R * 0.7 + max(0.0, excess) / mass)
+        deb = Debris(eph, b, t, pos, v_cm, v_spread, seed=b + 17 * self.shots_fired)
+        self.debris.append(deb)
+        self.effects.append((Explosion(self.app.ui, BODIES[b].color, True, seed=b),
+                             lambda d=deb: d.r.mean(axis=0)))
+        self.flash = 1.0
+        self.cam.shake = self.app.ui.px(16)
+        self.app.sounds.play("boom")
+        eph.destroy(b)
+
+    def _win(self, pred, kind):
+        score = level_score(self.U0, self.energy_spent)
+        lv = self.level
+        new_best = self.app.save.record(lv, score)
+        name = BODIES[self.T].name.upper()
+        hit = pred.kind == "hit"
+        self.result = {"win": True, "score": score, "stars": stars_for(lv, score), "new_best": new_best,
+                       "mass": pred.params.mass, "speed": pred.params.speed,
+                       "v_imp": pred.v_imp if hit else 0.0, "direct": hit and pred.direct,
+                       "flight": (pred.t_hit if hit else pred.t_play_end) - pred.params.t0,
+                       "shot": self.shots_fired, "kind": kind, "energy": self.energy_spent,
+                       "site": "Earth" if pred.params.site is None else "a station"}
+        if kind == "destroyed":
+            sub = "It shattered." if self.shots_fired == 1 else "The final blow."
+            self.banner = Banner(f"{name} DESTROYED!", f"+{score:,} points", GOLD, 3.2)
+            self.result["how"] = sub
+        else:
+            k = self.knock
+            self.state = "knockout"
+            self.result.update(a_old=k["a_old"], a_new=k["a_new"], e_new=k["e_new"])
+            parent = BODIES[k["parent"]].name
+            if kind == "unbound":
+                title = f"{name} FLUNG OUT OF ORBIT!"
+                sub = f"It is escaping {'the Sun' if k['parent'] == SUN else parent} forever"
+            else:
+                title = f"{name} KNOCKED OUT OF ORBIT!"
+                change = k["a_new"] / k["a_old"] - 1
+                sub = (f"Orbit {fmt_dist(k['a_old'])} -> {fmt_dist(k['a_new'])} across "
+                       f"({change:+.0%})" if abs(change) > 0.2 else
+                       f"Orbit stretched into a long ellipse (eccentricity {k['e_new']:.2f})")
+            self.result["how"] = sub
+            self.banner = Banner(title, sub, GOLD, k["dur"])
+            self._frame_knockout(snap=False)
+        self.app.sounds.play("win")
+
+    def _outcome_update(self, dt):
+        self.outcome_age += dt
+        rate = 2 * DAY if self.T != MOON else 0.25 * DAY
+        self.world_t += rate * dt * min(1.0, self.outcome_age / 1.5)
+        if self.outcome_age > 3.4:
+            if self.outcome_win:
+                self.state = "result"
+                self._layout_overlay()
+            elif self.shots_left <= 0:
+                self.result = {"win": False}
+                self.state = "result"
+                self.app.sounds.play("fail")
+                self._layout_overlay()
+            else:
+                # Every shot is fired from the same moment: the solar system goes
+                # back to how it was at launch (damage stays), shown as a quick
+                # rewind - so what you learned from this shot applies directly.
+                self._restore_world()
+                self.state = "rewind"
+                self.rewind = {"from": self.world_t, "to": self.last_launch, "age": 0.0, "dur": 1.4}
+                self.banner = Banner("REWINDING", "Back to your launch moment - damage stays", DIM, 1.6)
+                self.view_overview()
+
+    def _restore_world(self):
+        """Undo the orbit changes of the last shot (its damage, and anything it
+        destroyed, stay)."""
+        snap = getattr(self, "eph_before", None)
+        if snap is None:
+            return
+        eph = self.eph
+        for name in ("a0", "adot", "e0", "edot", "L0", "Ldot", "w0", "wdot", "t0", "dir", "mass", "radius"):
+            getattr(eph, name)[:] = getattr(snap, name)
+        eph.version += 1
+        self.debris = []          # wreckage of a collateral victim would rewind into a planet
+        self.runaways = []
+
+    def _back_to_aim(self):
+        self.state = "aim"
+        self.world_t = self.t_launch
+        self.preview_shown = None
+        self.preview_job = None
+        self._invalidate()
+        self.view_overview()
+
+    def _rewind_update(self, dt):
+        rw = self.rewind
+        rw["age"] = min(rw["dur"], rw["age"] + dt)
+        s = rw["age"] / rw["dur"]
+        s = s * s * (3 - 2 * s)                      # ease in and out
+        self.world_t = rw["from"] + (rw["to"] - rw["from"]) * s
+        if rw["age"] >= rw["dur"]:
+            self.t_launch = rw["to"]
+            self.rewind = None
+            self._back_to_aim()
+
+    # ----------------------------------------------------------- overlays
+
+    def open_pause(self):
+        if self.state == "result":
+            return
+        if self.focus is not None:
+            self.focus.cancel()
+            self.focus = None
+            return
+        if self.placing:
+            self.placing = False
+            return
+        self.paused = not self.paused
+        self._layout_overlay()
+
+    def _layout_overlay(self):
+        app, ui = self.app, self.app.ui
+        r = app.screen.get_rect()
+        btns = []
+        if self.paused:
+            btns = [Button("RESUME", self.open_pause, "primary", hint="Esc"),
+                    Button("RESTART LEVEL", lambda: app.play(self.level_index)),
+                    Button("CHOOSE TARGET", lambda: app.show_levels()),
+                    Button("SOUND: " + ("ON" if app.sounds.enabled else "OFF"), self._toggle_sound),
+                    Button("QUIT TO TITLE", lambda: app.show_title(), "ghost")]
+            w, h = ui.px(320), ui.px(48)
+            y = r.centery - (len(btns) * (h + ui.px(10))) // 2 + ui.px(20)
+            for b in btns:
+                b.rect = pygame.Rect(r.centerx - w // 2, y, w, h)
+                y += h + ui.px(10)
+        elif self.state == "result" and self.result is not None:
+            nxt = self.level_index + 1
+            btns = [Button("RETRY", lambda: app.play(self.level_index), hint="R")]
+            if self.result["win"] and nxt < len(LEVELS):
+                btns.append(Button("NEXT TARGET", lambda: app.play(nxt), "primary", hint="Enter"))
+            btns.append(Button("TARGETS", lambda: app.show_levels(), "ghost", hint="Esc"))
+            w, h = ui.px(170), ui.px(46)
+            total = len(btns) * w + (len(btns) - 1) * ui.px(12)
+            x = r.centerx - total // 2
+            y = r.centery + ui.px(170)
+            for b in btns:
+                b.rect = pygame.Rect(x, y, w, h)
+                x += w + ui.px(12)
+        self.overlay_buttons = btns
+
+    def _toggle_sound(self):
+        s = self.app.sounds
+        s.enabled = not s.enabled
+        self.app.save.sound = s.enabled
+        self.app.save.save()
+        self._layout_overlay()
+
+    def _toast(self, text, secs=3.0):
+        self.toast = (text, time.monotonic() + secs)
+
+    # ----------------------------------------------------------- input
+
+    def _commit_focus(self):
+        f = self.focus
+        self.focus = None
+        if f is not None:
+            err = f.finish()
+            if err:
+                self._toast(err, 4)
+                self.app.sounds.play("fail")
+
+    def handle(self, ev):
+        app = self.app
+        if self.overlay_buttons:
+            for b in self.overlay_buttons:
+                if b.handle(ev, app):
+                    return
+            if ev.type == pygame.KEYDOWN:
+                if self.paused and ev.key == pygame.K_ESCAPE:
+                    self.open_pause()
+                elif self.state == "result":
+                    if ev.key == pygame.K_r:
+                        app.play(self.level_index)
+                    elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self.result["win"] \
+                            and self.level_index + 1 < len(LEVELS):
+                        app.play(self.level_index + 1)
+                    elif ev.key == pygame.K_ESCAPE:
+                        app.show_levels()
+            return
+        # A typed-value box being edited gets every key.
+        if self.focus is not None and ev.type == pygame.KEYDOWN:
+            res = self.focus.key(ev)
+            if res == "done":
+                self._commit_focus()
+            elif res == "cancel":
+                self.focus.cancel()
+                self.focus = None
+            elif res == "next":
+                i = self.fields.index(self.focus)
+                self._commit_focus()
+                if self.state == "aim":
+                    self.focus = self.fields[(i + 1) % len(self.fields)]
+                    self.focus.begin()
+            return
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+            clicked = next((f for f in self.fields if f.rect.collidepoint(ev.pos)), None) \
+                if self.state == "aim" else None
+            if self.focus is not None and clicked is not self.focus:
+                self._commit_focus()
+            if clicked is not None:
+                if clicked is not self.focus:
+                    self.focus = clicked
+                    clicked.begin()
+                    app.sounds.play("click")
+                return
+        for w in (self.btn_menu, self.btn_help):
+            if w.handle(ev, app):
+                return
+        if ev.type == pygame.KEYDOWN:
+            self._key(ev)
+            return
+        if self.state == "aim":
+            for w in self.widgets:
+                if w.handle(ev, app):
+                    return
+        self._map_mouse(ev)
+
+    def _key(self, ev):
+        k = ev.key
+        mods = pygame.key.get_mods()
+        if k == pygame.K_ESCAPE:
+            self.open_pause()
+        elif k in (pygame.K_h, pygame.K_F1):
+            self.app.show_help()
+        elif k == pygame.K_1:
+            self.view_overview()
+        elif k == pygame.K_2:
+            if self.site is None:
+                self.view_body(EARTH, 60 * self.eph.radius[EARTH])
+            else:
+                self.cam.frame([self.site], min_half=5e9)
+        elif k == pygame.K_3 and self.eph.alive[self.T]:
+            self.view_body(self.T, 3 * hitbox_radius(self.eph.radius[self.T], self.T))
+        elif self.state in ("flight", "knockout"):
+            if k in (pygame.K_s, pygame.K_RETURN, pygame.K_KP_ENTER):
+                self.skip_flight()
+        elif self.state == "aim":
+            if k in (pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER):
+                self.fire()
+            elif k == pygame.K_p:
+                self.start_placing()
+            elif k == pygame.K_e:
+                self.use_earth()
+            elif k == pygame.K_TAB:
+                self.focus = self.f_speed
+                self.f_speed.begin()
+            elif k == pygame.K_LEFTBRACKET:
+                self._shift_date(-(30 if mods & pygame.KMOD_SHIFT else 1) * DAY)
+            elif k == pygame.K_RIGHTBRACKET:
+                self._shift_date((30 if mods & pygame.KMOD_SHIFT else 1) * DAY)
+
+    def _map_mouse(self, ev):
+        cam = self.cam
+        if ev.type == pygame.MOUSEWHEEL:
+            mx, my = pygame.mouse.get_pos()
+            if cam.rect.collidepoint((mx, my)):
+                cam.zoom_at(1.18 ** ev.y, mx, my)
+        elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button in (1, 2, 3) and cam.rect.collidepoint(ev.pos):
+            self.drag_start = ev.pos
+            self.dragging = ev.button != 1
+        elif ev.type == pygame.MOUSEMOTION and self.drag_start is not None:
+            if not self.dragging:
+                dx, dy = ev.pos[0] - self.drag_start[0], ev.pos[1] - self.drag_start[1]
+                self.dragging = dx * dx + dy * dy > 25
+            if self.dragging:
+                cam.pan(*ev.rel)
+        elif ev.type == pygame.MOUSEBUTTONUP and ev.button in (1, 2, 3) and self.drag_start is not None:
+            if not self.dragging and ev.button == 1 and self.state == "aim":
+                w = cam.to_world(*ev.pos)
+                if self.placing:
+                    self.place_station(w)
+                else:
+                    sp = self.site_pos()
+                    self._set_world_angle(math.atan2(w[1] - sp[1], w[0] - sp[0]))
+            self.drag_start = None
+            self.dragging = False
+
+    # ----------------------------------------------------------- update
+
+    def update(self, dt):
+        if self.state != "knockout":
+            encounter = (self.state == "flight" and len(getattr(self, "segments", [])) > 1
+                         and self.play_seg == len(self.segments) - 1)
+            self.cam.update(dt, 9.0 if encounter else 4.0 if self.state == "flight" else 6.0)
+        else:
+            # Pull back quickly to show the whole scene, then follow gently.
+            self.cam.update(dt, 7.0 if self.knock["age"] < 1.2 else 3.5)
+        for ex, _ in self.effects:
+            ex.update(dt)
+        self.effects = [(e, a) for e, a in self.effects if not e.done]
+        self.flash = max(0.0, self.flash - dt * 2.2)
+        if self.banner is not None:
+            self.banner.age += dt
+            if self.banner.done:
+                self.banner = None
+        if self.paused:
+            return
+        if self.state == "aim":
+            self._aim_update(dt)
+        elif self.state == "flight":
+            self._flight_update(dt)
+        elif self.state == "outcome":
+            self._outcome_update(dt)
+        elif self.state == "knockout":
+            self._knockout_update(dt)
+        elif self.state == "rewind":
+            self._rewind_update(dt)
+        elif self.state == "result":
+            if self.knock is not None:
+                self.world_t += self.result_rate * dt
+                pos, pp = self._knock_positions()
+                self.knock["trail"].append(pos - pp)
+                if len(self.knock["trail"]) > 900:
+                    self.knock["trail"] = self.knock["trail"][::2]
+            else:
+                self.world_t += 1.5 * DAY * dt if self.T != MOON else 0.2 * DAY * dt
+        for d in self.debris:
+            d.advance_to(self.world_t)
+        for r in self.runaways:
+            r.advance_to(self.world_t)
+
+    def _aim_update(self, dt):
+        if self.focus is None:               # no shortcuts while typing
+            keys = pygame.key.get_pressed()
+            mods = pygame.key.get_mods()
+            shift, ctrl = mods & pygame.KMOD_SHIFT, mods & pygame.KMOD_CTRL
+            watched = (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN,
+                       pygame.K_PAGEUP, pygame.K_PAGEDOWN)
+            for k in self.keyrep.update(dt, keys, watched):
+                if k in (pygame.K_LEFT, pygame.K_RIGHT):
+                    step = math.radians(0.001 if (shift and ctrl) else 0.01 if ctrl else 0.1 if shift else 1.0)
+                    self._set_angle(self.angle + (step if k == pygame.K_LEFT else -step))
+                elif k in (pygame.K_UP, pygame.K_DOWN):
+                    f = 1.001 if shift else 1.1 if ctrl else 1.01
+                    self._set_speed(self.speed * (f if k == pygame.K_UP else 1 / f))
+                elif k in (pygame.K_PAGEUP, pygame.K_PAGEDOWN):
+                    f = 1.05 if shift else 2.0
+                    self._set_mass(self.mass * (f if k == pygame.K_PAGEUP else 1 / f))
+            waiting = keys[pygame.K_w] or self.btn_wait.pressed
+        else:
+            waiting = self.btn_wait.pressed
+        if waiting:
+            self.wait_time += dt
+            rate = min(400.0, 6.0 * 2 ** (self.wait_time / 0.5)) * DAY
+            self._set_date(self.t_launch + rate * dt)
+        else:
+            self.wait_time = 0.0
+        self.world_t = self.t_launch
+        self._compute_step()
+
+    # ----------------------------------------------------------- drawing
+
+    def draw(self, surf):
+        ui = self.app.ui
+        eph = self.eph
+        scr = self.app.world.draw(surf, self.cam, eph, self.world_t, target=self.T,
+                                  offsets=self.flight_offsets())
+        clip = surf.get_clip()
+        surf.set_clip(self.cam.rect)
+        self._draw_zones(surf)
+        for d in self.debris:
+            pts = self.cam.to_screen(d.r)
+            col = lerp_color(BG, d.color, 0.9)
+            w, h = surf.get_size()
+            for (x, y), s in zip(pts, d.size):
+                if -5 < x < w + 5 and -5 < y < h + 5:
+                    pygame.draw.circle(surf, col, (int(x), int(y)), max(1, int(s * ui.scale)))
+        if self.knock is not None:
+            self._draw_knock(surf)
+        self._draw_runaways(surf)
+        if self.state == "aim":
+            self._draw_history(surf)
+            self._draw_aim_layer(surf, scr)
+        elif self.state in ("flight", "outcome"):
+            self._draw_flight_layer(surf)
+        for ex, anchor in self.effects:
+            ex.draw(surf, self.cam.to_screen(anchor()))
+        if self.banner is not None:
+            self.banner.draw(surf, ui, (self.cam.rect.centerx, self.cam.rect.y + ui.px(90)))
+        self._draw_map_hud(surf)
+        surf.set_clip(clip)
+        if self.flash > 0.02:
+            ui.veil(surf, (255, 240, 220, 200 * self.flash ** 2))
+        self._draw_topbar(surf)
+        if self.state == "aim":
+            self._draw_panel(surf)
+        else:
+            self._draw_flight_panel(surf)
+        if self.state == "result" and self.result is not None:
+            self._draw_result(surf)
+        if self.paused:
+            self._draw_pause(surf)
+        text, until = self.toast
+        if text and time.monotonic() < until:
+            img = ui.text(text, "body", TEXT)
+            r = img.get_rect(midbottom=(self.cam.rect.centerx, self.cam.rect.bottom - ui.px(48)))
+            ui.panel(surf, r.inflate(ui.px(24), ui.px(12)), (20, 24, 44), 235)
+            surf.blit(img, r)
+
+    def _circle(self, surf, center_world, radius_m, color, width=1):
+        c = self.cam.to_screen(center_world)
+        r = radius_m * self.cam.scale
+        w, h = surf.get_size()
+        if 3 <= r < 6 * max(w, h) and abs(c[0] - w / 2) < w + r and abs(c[1] - h / 2) < h + r:
+            pygame.draw.circle(surf, color, (int(c[0]), int(c[1])), int(r), width)
+
+    def _draw_zones(self, surf):
+        """The target's hitbox (with its bullseye) and integrity, and (with a
+        station) the no-launch zone."""
+        eph, T, ui = self.eph, self.T, self.app.ui
+        if eph.alive[T] and self.state != "knockout":
+            P = eph.positions(self.world_t)
+            off = self.flight_offsets()
+            if off is not None:
+                P = P + off
+            R = eph.radius[T]
+            H = hitbox_radius(R, T)
+            self._circle(surf, P[T], H, lerp_color(BG, BAD, 0.8), 2)
+            self._circle(surf, P[T], BULLSEYE * H, lerp_color(BG, BAD, 0.55), 1)
+            c = self.cam.to_screen(P[T])
+            rr = H * self.cam.scale
+            if 30 < rr < 3000 and self.state == "aim":
+                ui.blit(surf, "HITBOX", (c[0], c[1] - rr - ui.px(4)), "tiny", lerp_color(BG, BAD, 0.8), True,
+                        "midbottom")
+            if self.state == "aim" and (self.placing or self.site is not None):
+                self._circle(surf, P[T], no_launch_radius(R, T), lerp_color(BG, BAD, 0.45))
+            if eph.hp[T] < 0.999:
+                rr2 = max(body_px(ui, T, R, self.cam.scale), min(rr, ui.px(60)))
+                if rr2 < 2000:
+                    bw, bh = ui.px(64), ui.px(6)
+                    bar = pygame.Rect(int(c[0] - bw / 2), int(c[1] - rr2 - ui.px(16)), bw, bh)
+                    pygame.draw.rect(surf, (40, 30, 40), bar, border_radius=ui.px(3))
+                    fill = bar.copy()
+                    fill.w = max(1, int(bw * eph.hp[T]))
+                    pygame.draw.rect(surf, lerp_color(BAD, GOOD, eph.hp[T]), fill, border_radius=ui.px(3))
+        if self.site is not None and self.state not in ("result", "knockout"):
+            s = self.cam.to_screen(self.site)
+            x, y, k = int(s[0]), int(s[1]), ui.px(6)
+            ok = self.station_problem(self.site, self.t_launch if self.state == "aim" else None) is None
+            col = ACCENT if ok else BAD
+            pygame.draw.polygon(surf, col, [(x, y - k), (x + k, y), (x, y + k), (x - k, y)], 2)
+            ui.blit(surf, "STATION", (x + k + ui.px(4), y - ui.px(8)), "tiny", col, True)
+
+    def _draw_path(self, surf, pred: Prediction, upto: Optional[float] = None, dim: float = 0.0,
+                   fade_from: Optional[float] = None, color_a=TRAJ_A, color_b=TRAJ_B, width: int = 2,
+                   shift_body: int = -1):
+        ts, rs, vs = pred.path()
+        if len(ts) < 2:
+            return
+        if shift_body >= 0 and len(pred.flight.path_dr) == len(ts):
+            # The path as seen with the pulled body: shift by its displacement.
+            rs = rs + np.array(pred.flight.path_dr)[:, shift_body]
+        if upto is not None:
+            k = int(np.searchsorted(ts, upto))
+            ts, rs = ts[:k], rs[:k]
+            if len(ts) < 1:
+                return
+            ts = np.append(ts, upto)
+            end = pred.position(upto)
+            if shift_body >= 0:
+                end = end + pred.displacement(upto)[shift_body]
+            rs = np.vstack([rs, end])
+        pts = self.cam.to_screen(rs)
+        n = len(pts)
+        chunk = max(2, n // 32)
+        span = max(ts[-1] - ts[0], 1.0)
+        for i in range(0, n - 1, chunk - 1):
+            seg = pts[i:i + chunk]
+            f = (ts[min(i, n - 1)] - ts[0]) / span
+            col = lerp_color(color_a, color_b, f)
+            a = 1.0 - dim
+            if fade_from is not None and ts[min(i, n - 1)] > fade_from:
+                a *= max(0.0, 1.0 - (ts[min(i, n - 1)] - fade_from) / max(ts[-1] - fade_from, 1.0))
+            draw_polyline(surf, seg, lerp_color(BG, col, a), width if a > 0.6 else 1)
+
+    def _draw_aim_layer(self, surf, scr):
+        ui, eph = self.app.ui, self.eph
+        # How long the shot will likely take, judged from the tracking line.
+        span = 60 * DAY
+        pv = self.preview_shown
+        if pv is not None and len(pv.path()[0]) > 1:
+            ts = pv.path()[0]
+            span = max(span, (ts[-1] - ts[0]) / PREVIEW_FRACTION * 1.5)
+        span = min(span, self.level.horizon)
+        step = self._tick_step(span)
+        self.aim_tick_step = step
+        # Where the target is going (arrows), with the same time marks as your shot.
+        if eph.alive[self.T]:
+            self._draw_track(surf, self.T, self.t_launch, self.t_launch + span, self.t_launch, step,
+                             lerp_color(BG, BODIES[self.T].color, 0.95))
+        self._draw_preview(surf)
+        # Aim arrow from the launch site.
+        e = self.cam.to_screen(self.site_pos())
+        a = self.angle + prograde_angle(eph, self.t_launch, self.site)
+        L = ui.px(46)
+        tip = (e[0] + L * math.cos(a), e[1] - L * math.sin(a))
+        pygame.draw.line(surf, ACCENT, (int(e[0]), int(e[1])), (int(tip[0]), int(tip[1])), ui.px(2))
+        for da in (2.6, -2.6):
+            q = (tip[0] + ui.px(9) * math.cos(a + da), tip[1] - ui.px(9) * math.sin(a + da))
+            pygame.draw.line(surf, ACCENT, (int(tip[0]), int(tip[1])), (int(q[0]), int(q[1])), ui.px(2))
+        if self.placing:
+            mx, my = pygame.mouse.get_pos()
+            if self.cam.rect.collidepoint((mx, my)):
+                w = self.cam.to_world(mx, my)
+                why = self.station_problem(w)
+                col = BAD if why else ACCENT
+                k = ui.px(7)
+                pygame.draw.polygon(surf, col, [(mx, my - k), (mx + k, my), (mx, my + k), (mx - k, my)], 1)
+                ui.blit(surf, why or f"{fmt_dist(float(np.hypot(*w)))} from the Sun",
+                        (mx + ui.px(12), my + ui.px(8)), "small", col)
+
+    def _draw_history(self, surf):
+        """Earlier shots, drawn in full.  Every shot starts from the same
+        moment, so they line up: for a miss, a dashed link shows where the
+        target was when your shot passed closest."""
+        ui, eph = self.app.ui, self.eph
+        for h in self.history:
+            pred = h["pred"]
+            self._draw_path(surf, pred, upto=h["t_end"], dim=0.55, color_a=(150, 160, 190),
+                            color_b=(200, 150, 190), width=1)
+            col = (210, 200, 230)
+            p = self.cam.to_screen(pred.position(h["t_end"]))
+            if pred.kind != "hit" and math.isfinite(pred.t_closest) and eph.alive[self.T]:
+                p = self.cam.to_screen(pred.closest_pos)
+                g = self.cam.to_screen(eph.positions(pred.t_closest)[self.T])
+                pts = np.linspace(p, g, 24)
+                for i in range(0, 23, 2):
+                    draw_polyline(surf, pts[i:i + 2], lerp_color(BG, col, 0.7), 1)
+                R = eph.radius[self.T]
+                gr = int(max(body_px(ui, self.T, R, self.cam.scale), ui.px(5)))
+                pygame.draw.circle(surf, lerp_color(BG, BODIES[self.T].color, 0.8), (int(g[0]), int(g[1])), gr, 1)
+                ui.blit(surf, f"{BODIES[self.T].name} then", (g[0] + gr + ui.px(4), g[1] - ui.px(6)), "tiny",
+                        lerp_color(BG, BODIES[self.T].color, 0.8))
+            pygame.draw.circle(surf, col, (int(p[0]), int(p[1])), ui.px(3))
+            ui.blit(surf, str(h["n"]), (p[0] + ui.px(5), p[1] - ui.px(16)), "small", col, True)
+
+    def _draw_flight_layer(self, surf):
+        ui, eph = self.app.ui, self.eph
+        pred = self.flight_pred
+        t = self.flight_t if self.state == "flight" else min(self.world_t, pred.t_play_end)
+        tt = min(t, pred.t_play_end)
+        # The target: where it has been (solid) and where it is going (arrows).
+        if eph.alive[self.T] and self.state == "flight":
+            col = lerp_color(BG, BODIES[self.T].color, 0.9)
+            step = self._tick_step(self.flight_t1 - self.flight_t0)
+            self._draw_track(surf, self.T, self.flight_t0, tt, self.flight_t0, step,
+                             lerp_color(BG, col, 0.5), arrows=False, labels=False, solid=True)
+            self._draw_track(surf, self.T, tt, self.flight_t1, self.flight_t0, step, col)
+        self._draw_path(surf, pred, upto=tt, shift_body=self.pull_dom)
+        if self.state == "flight" or pred.kind not in ("hit", "other"):
+            p = self.cam.to_screen(pred.position(tt) + self.shot_shift(tt))
+            x, y = int(p[0]), int(p[1])
+            pygame.draw.circle(surf, (255, 255, 255), (x, y), ui.px(5))
+            pygame.draw.circle(surf, TRAJ_B, (x, y), ui.px(10), 2)
+            if self.state == "flight":
+                ui.blit(surf, "YOUR SHOT", (x + ui.px(12), y - ui.px(8)), "tiny", (255, 255, 255), True)
+        if self.state == "outcome" and pred.kind != "hit" and math.isfinite(pred.t_closest) and eph.alive[self.T]:
+            # Where the target was when the shot passed closest.
+            p = self.cam.to_screen(pred.closest_pos)
+            g = self.cam.to_screen(eph.positions(pred.t_closest)[self.T])
+            pts = np.linspace(p, g, 30)
+            for i in range(0, 29, 2):
+                draw_polyline(surf, pts[i:i + 2], (230, 220, 240), 1)
+            ui.blit(surf, f"missed by {fmt_dist(pred.closest)}", ((p[0] + g[0]) / 2 + ui.px(8),
+                    (p[1] + g[1]) / 2), "small", (230, 220, 240), True)
+            col = lerp_color(BG, BODIES[self.T].color, 0.9)
+            gr = int(max(body_px(ui, self.T, eph.radius[self.T], self.cam.scale), ui.px(6)))
+            pygame.draw.circle(surf, col, (int(g[0]), int(g[1])), gr, 2)
+            ui.blit(surf, f"{BODIES[self.T].name} was here", (g[0] + gr + ui.px(5), g[1] - ui.px(7)), "small",
+                    col, True)
+
+    def _draw_topbar(self, surf):
+        ui = self.app.ui
+        r = surf.get_rect()
+        bar = pygame.Rect(0, 0, r.w, self.top_h)
+        pygame.draw.rect(surf, (10, 13, 26), bar)
+        pygame.draw.line(surf, PANEL_EDGE, (0, bar.bottom - 1), (r.w, bar.bottom - 1))
+        self.btn_menu.draw(surf, ui)
+        self.btn_help.draw(surf, ui)
+        name = BODIES[self.T].name.upper()
+        ui.blit(surf, f"TARGET {self.level_index + 1}:  {name}", (ui.px(222), bar.centery), "h2", TEXT, True,
+                "midleft")
+        days = (self.world_t - EPOCH_T) / DAY
+        ui.blit(surf, fmt_date(self.world_t), (bar.centerx, bar.centery - ui.px(8)), "h2", TEXT, True, "center")
+        ui.blit(surf, f"day {days:,.0f} of the mission", (bar.centerx, bar.centery + ui.px(12)), "tiny", DIM,
+                anchor="center")
+        x = r.w - ui.px(16)
+        best = self.app.save.best.get(BODIES[self.T].name, 0)
+        img = ui.text(f"best {best:,}" if best else "no best yet", "small", GOLD if best else FAINT)
+        surf.blit(img, img.get_rect(midright=(x, bar.centery)))
+        x -= img.get_width() + ui.px(26)
+        for k in range(SHOTS_PER_LEVEL):
+            filled = k < self.shots_left
+            c = (x - k * ui.px(16), bar.centery)
+            pygame.draw.circle(surf, ACCENT if filled else (50, 58, 90), c, ui.px(5), 0 if filled else 1)
+        ui.blit(surf, "SHOTS", (x - SHOTS_PER_LEVEL * ui.px(16) - ui.px(4), bar.centery), "small", DIM,
+                anchor="midright")
+
+    def _section(self, surf, y, title, right_text: str = ""):
+        ui = self.app.ui
+        x = self.panel.x + ui.px(16)
+        right = self.panel.right - ui.px(16)
+        img = ui.text(title, "tiny", FAINT, True)
+        surf.blit(img, (x, y))
+        x_end = right
+        if right_text:
+            room = right - (x + img.get_width() + ui.px(24))
+            rr = ui.blit_fit(surf, right_text, (right, y), room, "tiny", DIM, anchor="topright")
+            x_end = rr.x - ui.px(8)
+        if x_end > x + img.get_width() + ui.px(8):
+            pygame.draw.line(surf, (40, 48, 80), (x + img.get_width() + ui.px(8), y + img.get_height() // 2),
+                             (x_end, y + img.get_height() // 2))
+
+    def _draw_panel(self, surf):
+        ui, eph, T = self.app.ui, self.eph, self.T
+        ui.panel(surf, self.panel)
+        x = self.panel.x + ui.px(16)
+        right = self.panel.right - ui.px(16)
+        # ---- target
+        self._section(surf, self.y_target, "TARGET")
+        b = BODIES[T]
+        y = self.y_target + ui.px(16)
+        pygame.draw.circle(surf, b.color, (x + ui.px(9), y + ui.px(11)), ui.px(8))
+        ui.blit(surf, b.name, (x + ui.px(26), y + ui.px(1)), "h2", TEXT, True)
+        if eph.alive[T]:
+            M, R = eph.mass[T], eph.radius[T]
+            P = eph.positions(self.t_launch)
+            ui.blit(surf, f"{fmt_dist(float(np.hypot(*(P[T] - self.site_pos()))))} from you",
+                    (right, y + ui.px(4)), "small", DIM, anchor="topright")
+            hp = eph.hp[T]
+            ui.blit(surf, "Integrity", (x, y + ui.px(26)), "small", DIM)
+            bar = pygame.Rect(x + ui.px(70), y + ui.px(30), right - x - ui.px(118), ui.px(8))
+            pygame.draw.rect(surf, (36, 44, 74), bar, border_radius=ui.px(4))
+            fill = bar.copy()
+            fill.w = max(1, int(bar.w * hp))
+            pygame.draw.rect(surf, lerp_color(BAD, GOOD, hp), fill, border_radius=ui.px(4))
+            ui.blit(surf, self._pct(hp), (right, y + ui.px(26)), "small", TEXT, True, "topright")
+            ui.blit_fit(surf, f"Shatters with {fmt_energy(hp * binding_energy(M, R))}",
+                        (x, y + ui.px(44)), right - x, "tiny", GOLD)
+        # ---- launch site
+        self._section(surf, self.y_site, "LAUNCH SITE")
+        self.btn_earth.style = "primary" if self.site is None and not self.placing else "normal"
+        self.btn_station.style = "primary" if (self.site is not None or self.placing) else "normal"
+        self.btn_earth.draw(surf, ui)
+        self.btn_station.draw(surf, ui)
+        if self.placing:
+            status, col = "Click the map to place the station.", ACCENT
+        elif self.site is None:
+            vesc = self.escape_speed()
+            status = f"From Earth: needs {fmt_speed(vesc, 3, self.speed_unit)} to escape"
+            col = BAD if self.speed < vesc else DIM
+        else:
+            why = self.station_problem(self.site)
+            status = why or (f"Station {fmt_dist(float(np.hypot(*self.site)))} from the Sun, "
+                             f"orbiting at {fmt_speed(float(np.hypot(*station_velocity(self.site))))}")
+            col = BAD if why else DIM
+        ui.blit_fit(surf, status, (x, self.y_site_status), right - x, "tiny", col)
+        # ---- shot
+        e_launch = 0.5 * self.mass * max(self.speed, SCORE_MIN_SPEED) ** 2
+        self._section(surf, self.y_shot, "YOUR SHOT", "energy: " + fmt_energy(e_launch))
+        su = next(u for u in SPEED_REFS if u.key == self.speed_unit)
+        mu_ = next(u for u in MASS_REFS if u.key == self.mass_unit)
+        ui.blit(surf, "Launch speed", (x, self.y_speed), "body", TEXT)
+        self.f_speed.draw(surf, ui)
+        self.speed_slider.draw(surf, ui)
+        ui.blit(surf, "vs Earth" if self.site is None else "vs station", (x, self.y_speed + ui.px(18)),
+                "tiny", FAINT)
+        ui.blit_fit(surf, f"{su.one} = {su.what}", (x, self.speed_slider.rect.bottom + ui.px(4)), right - x,
+                    "tiny", FAINT)
+        ui.blit(surf, "Mass", (x, self.y_mass), "body", TEXT)
+        self.f_mass.draw(surf, ui)
+        self.mass_slider.draw(surf, ui)
+        ui.blit_fit(surf, f"1 {mu_.one} = {mu_.what};  a ball {2 * slug_radius(self.mass) / 1e3:,.0f} km across",
+                    (x, self.mass_slider.rect.bottom + ui.px(4)), right - x, "tiny", FAINT)
+        ui.blit(surf, "Direction", (x, self.y_dir), "body", TEXT)
+        self.f_angle.draw(surf, ui)
+        pro = prograde_angle(eph, self.t_launch, self.site)
+        sp = self.site_pos()
+        sun_a = math.atan2(-sp[1], -sp[0])
+        self.dial.draw(surf, ui, self.angle + pro, pro, sun_a)
+        tx = self.dial.rect.right + ui.px(44)
+        ty = self.dial.rect.centery - ui.px(22)
+        ui.blit(surf, "degrees from prograde", (tx, ty), "tiny", DIM)
+        ui.blit(surf, "drag the dial, click the map,", (tx, ty + ui.px(16)), "tiny", FAINT)
+        ui.blit(surf, "Left/Right (+Shift, +Ctrl),", (tx, ty + ui.px(30)), "tiny", FAINT)
+        ui.blit(surf, "or type an exact value", (tx, ty + ui.px(44)), "tiny", FAINT)
+        ui.blit(surf, "Launch date", (x, self.y_date), "body", TEXT)
+        self.f_date.draw(surf, ui)
+        waited = (self.t_launch - self.t_min) / DAY
+        ui.blit(surf, f"+{waited:,.0f} days" if waited >= 0.5 else "earliest",
+                (x, self.y_date + ui.px(16)), "tiny", FAINT)
+        for btn in self.btn_date + [self.btn_wait]:
+            btn.draw(surf, ui)
+        # ---- last shot
+        self._section(surf, self.y_last, "LAST SHOT")
+        y = self.y_last + ui.px(18)
+        if self.history:
+            h = self.history[-1]
+            for text, color in h["lines"][:4]:
+                for line in ui.wrap(text, "small", right - x)[:3]:
+                    if y > self.btn_fire.rect.y - ui.px(18):
+                        break
+                    ui.blit(surf, line, (x, y), "small", color)
+                    y += ui.px(16)
+        else:
+            for line in ui.wrap("The tracking line shows only the first part of the flight. "
+                                "Fire, then use the miss report to correct.", "small", right - x):
+                ui.blit(surf, line, (x, y), "small", DIM)
+                y += ui.px(16)
+        # ---- fire
+        ok_site = self.site is None or self.station_problem(self.site) is None
+        self.btn_fire.enabled = self.state == "aim" and eph.alive[T] and ok_site and not self.placing
+        self.btn_fire.label = "LAUNCHING..." if self.fire_pending else "FIRE"
+        self.btn_fire.draw(surf, ui)
+
+    def _draw_flight_panel(self, surf):
+        ui = self.app.ui
+        pred = self.flight_pred
+        ui.panel(surf, self.panel)
+        x = self.panel.x + ui.px(16)
+        right = self.panel.right - ui.px(16)
+        y = self.panel.y + ui.px(16)
+        self._section(surf, y, f"SHOT {self.shots_fired}")
+        y += ui.px(24)
+        if self.state == "flight":
+            tt = min(self.flight_t, pred.t_play_end)
+        else:
+            tt = pred.t_hit if pred.kind in ("hit", "other") else pred.t_play_end
+        rows = [("Flight time", fmt_span(tt - pred.params.t0)),
+                ("Mass", fmt_mass(pred.params.mass)),
+                ("Launch speed", fmt_speed(pred.params.speed))]
+        p = pred.position(tt)
+        ts, rs, vs = pred.path()
+        i = min(len(ts) - 1, max(0, int(np.searchsorted(ts, tt))))
+        v = vs[i]
+        P, V = self.eph.state(tt)
+        rows.append(("Speed vs Sun", fmt_speed(float(np.hypot(*v)))))
+        rows.append(("Distance from Sun", fmt_dist(float(np.hypot(*p)))))
+        if self.eph.alive[self.T]:
+            rows.append((f"To {BODIES[self.T].name}", fmt_dist(float(np.hypot(*(p - P[self.T]))))))
+            rows.append((f"Speed vs {BODIES[self.T].name}", fmt_speed(float(np.hypot(*(v - V[self.T]))))))
+            rows.append((f"{BODIES[self.T].name} integrity", self._pct(self.eph.hp[self.T])))
+        for label, val in rows:
+            ui.blit(surf, label, (x, y), "body", DIM)
+            ui.blit(surf, val, (right, y), "body", TEXT, True, "topright")
+            y += ui.px(24)
+        y += ui.px(10)
+        if self.state == "flight":
+            ui.blit(surf, "hold Space to speed up,  S to skip", (x, y), "small", FAINT)
+        elif self.state == "knockout":
+            ui.blit(surf, "S to skip", (x, y), "small", FAINT)
+        elif self.history:
+            for text, color in self.history[-1]["lines"][:5]:
+                for line in ui.wrap(text, "small", right - x)[:3]:
+                    ui.blit(surf, line, (x, y), "small", color)
+                    y += ui.px(17)
+
+    def _draw_map_hud(self, surf):
+        ui = self.app.ui
+        r = self.cam.rect
+        if self.state == "aim":
+            hint = ("wheel zoom  -  drag pan  -  click: aim" + ("" if not self.placing else " / place station") +
+                    "  -  P station, E Earth  -  1 / 2 / 3 views  -  Space fire")
+            ui.blit(surf, hint, (r.x + ui.px(14), r.bottom - ui.px(14)), "tiny", FAINT, anchor="bottomleft")
+        target_px = ui.px(120)
+        m = target_px / self.cam.scale
+        unit, um = ("AU", AU) if m >= 0.02 * AU else ("km", 1000.0)
+        val = m / um
+        base = 10 ** math.floor(math.log10(val))
+        nice = next(k * base for k in (5, 2, 1) if k * base <= val)
+        px = nice * um * self.cam.scale
+        x2, y = r.right - ui.px(18), r.bottom - ui.px(18)
+        pygame.draw.line(surf, DIM, (x2 - px, y), (x2, y), 1)
+        pygame.draw.line(surf, DIM, (x2 - px, y - ui.px(4)), (x2 - px, y + ui.px(4)), 1)
+        pygame.draw.line(surf, DIM, (x2, y - ui.px(4)), (x2, y + ui.px(4)), 1)
+        label = f"{nice:,.0f} {unit}" if nice >= 1 else f"{nice:g} {unit}"
+        ui.blit(surf, label, (x2 - px / 2, y - ui.px(6)), "tiny", DIM, anchor="midbottom")
+
+    def _draw_result(self, surf):
+        ui = self.app.ui
+        r = surf.get_rect()
+        ui.veil(surf, (4, 6, 14, 120 if self.knock is not None else 150))
+        box = pygame.Rect(0, 0, ui.px(600), ui.px(440))
+        box.center = (r.centerx, r.centery + ui.px(20))
+        res = self.result
+        ui.panel(surf, box, PANEL, 240, GOLD if res["win"] else PANEL_EDGE)
+        name = BODIES[self.T].name.upper()
+        y = box.y + ui.px(24)
+        if res["win"]:
+            title = {"destroyed": f"{name} DESTROYED", "knocked": f"{name} KNOCKED OUT OF ORBIT",
+                     "unbound": f"{name} FLUNG OUT OF ORBIT"}[res["kind"]]
+            ui.blit(surf, title, (box.centerx, y), "h1", GOLD, True, "midtop")
+            y += ui.px(36)
+            ui.blit(surf, res.get("how", ""), (box.centerx, y), "small", DIM, anchor="midtop")
+            y += ui.px(26)
+            draw_stars(surf, ui, (box.centerx, y + ui.px(14)), res["stars"], 15)
+            y += ui.px(40)
+            ui.blit(surf, f"{res['score']:,} points", (box.centerx, y), "big", TEXT, True, "midtop")
+            y += ui.px(52)
+            if res["new_best"]:
+                ui.blit(surf, "NEW BEST", (box.centerx, y - ui.px(8)), "small", GOOD, True, "midtop")
+                y += ui.px(14)
+            rows = [("Shots used", f"{res['shot']} of {SHOTS_PER_LEVEL}"),
+                    (f"Winning shot, from {res['site']}", f"{fmt_mass(res['mass'])} at {fmt_speed(res['speed'])}"),
+                    ("Energy you spent (all shots)", fmt_energy(res["energy"])),
+                    (f"{BODIES[self.T].name} could take", fmt_energy(self.U0)),
+                    ("Flight", fmt_span(res["flight"]))]
+            if res["kind"] == "destroyed" and res["v_imp"] > 0:
+                rows.append(("Final blow", ("dead-on" if res["direct"] else "graze") +
+                             f" at {fmt_speed(res['v_imp'])}"))
+            for a, b in rows:
+                ui.blit(surf, a, (box.x + ui.px(32), y), "small", DIM)
+                ui.blit(surf, b, (box.right - ui.px(32), y), "small", TEXT, anchor="topright")
+                y += ui.px(19)
+            lv = self.level
+            nxt = lv.stars[0] if res["stars"] < 2 else lv.stars[1] if res["stars"] < 3 else None
+            if nxt:
+                ui.blit(surf, f"{nxt:,} points for the next star: spend less energy (lighter, slower shots).",
+                        (box.centerx, y + ui.px(6)), "tiny", FAINT, anchor="midtop")
+        else:
+            ui.blit(surf, "OUT OF SHOTS", (box.centerx, y), "h1", BAD, True, "midtop")
+            y += ui.px(60)
+            hp = self.eph.hp[self.T] if self.eph.alive[self.T] else 0.0
+            for line in ui.wrap(f"{BODIES[self.T].name} survives with {self._pct(hp)} integrity. Study where "
+                                "your shots went - they are still drawn on the map - and try again.",
+                                "body", box.w - ui.px(80)):
+                ui.blit(surf, line, (box.centerx, y), "body", DIM, anchor="midtop")
+                y += ui.px(22)
+        for b in self.overlay_buttons:
+            b.draw(surf, ui)
+
+    def _draw_pause(self, surf):
+        ui = self.app.ui
+        r = surf.get_rect()
+        ui.veil(surf, (4, 6, 14, 170))
+        ui.blit(surf, "PAUSED", (r.centerx, self.overlay_buttons[0].rect.y - ui.px(50)), "h1", TEXT, True,
+                "center")
+        for b in self.overlay_buttons:
+            b.draw(surf, ui)
+
+    @staticmethod
+    def _pct(x: float) -> str:
+        x = max(0.0, x) * 100
+        return f"{x:.0f}%" if x >= 1 else f"{x:.2g}%"
+
+    def _hit_effect(self, b: int, big: bool):
+        ex = Explosion(self.app.ui, BODIES[b].color, big=False, seed=self.shots_fired + 7 * b)
+        self.effects.append((ex, lambda bb=b: self.eph.positions(self.world_t)[bb]))
+        self.cam.shake = self.app.ui.px(8 if big else 4)
+        self.app.sounds.play("thud")
+
+    def _start_knockout(self, b, kind, t, old_rel, a_old, a_new, e_new, run, r_rel, v_rel):
+        """Set up the cinematic: the old orbit stays as a ghost while the
+        planet swings out along its new path."""
+        parent = BODIES[b].parent
+        mu = G * (self.eph.mass[parent] + self.eph.mass[b])
+        p_old = 2 * math.pi * math.sqrt(a_old ** 3 / mu)
+        if kind == "knocked":
+            p_new = 2 * math.pi * math.sqrt(a_new ** 3 / mu)
+            span = 0.45 * min(p_old, p_new)
+        else:
+            span = 3.0 * float(np.hypot(*r_rel)) / max(float(np.hypot(*v_rel)), 1.0)
+        span = min(max(span, 3 * DAY), 60 * YEAR)
+        self.knock = {"body": b, "kind": kind, "t0": t, "old_rel": old_rel, "parent": parent,
+                      "a_old": a_old, "a_new": a_new, "e_new": e_new, "run": run,
+                      "span": span, "dur": 7.0, "age": 0.0, "trail": []}
+
+    def _knock_positions(self):
+        """(current position, parent position) of the knocked-out body."""
+        k, eph = self.knock, self.eph
+        P = eph.positions(self.world_t)
+        pp = P[k["parent"]] if eph.alive[k["parent"]] else np.zeros(2)
+        if k["run"] is not None:
+            return k["run"].r.copy(), pp
+        return P[k["body"]].copy(), pp
+
+    def _frame_knockout(self, snap=False):
+        k, eph = self.knock, self.eph
+        pos, pp = self._knock_positions()
+        pts = [pos]
+        # Lead the camera: also frame where the planet will be a moment from now.
+        ahead = k["span"] / k["dur"] * 0.8
+        if k["run"] is not None:
+            pts.append(pos + k["run"].v * ahead)
+        elif eph.alive[k["body"]]:
+            pts.append(eph.positions(self.world_t + ahead)[k["body"]])
+        if k["old_rel"] is not None:
+            pts += list(k["old_rel"][::12] + pp)
+        if k["kind"] == "knocked" and eph.alive[k["body"]]:
+            new = eph.orbit_polyline(k["body"], self.world_t, 120)
+            if new is not None:
+                pts += list(new[::4] + pp)
+        else:
+            pts += [np.asarray(p) + pp for p in k["trail"][::4]]
+        self.cam.frame(pts, margin=0.16, snap=snap)
+
+    def _knockout_update(self, dt):
+        k = self.knock
+        k["age"] = min(k["dur"], k["age"] + dt)
+        s = k["age"] / k["dur"]
+        self.world_t = k["t0"] + k["span"] * s ** 1.4
+        pos, pp = self._knock_positions()
+        k["trail"].append(pos - pp)
+        if len(k["trail"]) > 900:
+            k["trail"] = k["trail"][::2]
+        self._frame_knockout()
+        if k["age"] >= k["dur"]:
+            self.result_rate = 0.3 * k["span"] / k["dur"]
+            self.state = "result"
+            self._layout_overlay()
+
+    def _compute_step(self):
+        """Background work for this frame, most urgent first.
+
+        1. The tracking line.  The one on screen is never removed: a new one
+           is computed for the current settings and replaces it when ready
+           (meanwhile the old one is turned and moved to follow the aim).
+        2. The full flight, once the settings have stopped changing (or at
+           once if FIRE was pressed).
+        """
+        start = time.perf_counter()
+        cur = self._params()
+        if self.preview_job is None and not self._preview_current(self.preview_shown, cur):
+            self.preview_job = PreviewTrack(self.eph, self.T, cur, self.level.horizon, PREVIEW_FRACTION)
+        if self.preview_job is not None:
+            if self.preview_job.advance(COMPUTE_BUDGET):
+                self.preview_shown = self.preview_job
+                self.preview_job = None
+        if self.pred is None and (self.fire_pending or (
+                self._preview_current(self.preview_shown, cur)
+                and time.monotonic() - self.dirty_at > 0.25)):
+            self.pred = Prediction(self.eph, self.T, cur, self.level.horizon)
+        if self.pred is not None and not self.pred.done:
+            left = (COMPUTE_BUDGET + 0.004 if self.fire_pending else COMPUTE_BUDGET) - (time.perf_counter() - start)
+            self.pred.advance(max(0.002, left))
+        if self.fire_pending and self.pred is not None and self.pred.done:
+            self._start_flight()
+
+    def _preview_current(self, pv: Optional["PreviewTrack"], cur: ShotParams) -> bool:
+        if pv is None or pv.eph_version != self.eph.version:
+            return False
+        p = pv.params
+        return (p.t0 == cur.t0 and p.angle == cur.angle and p.speed == cur.speed and p.mass == cur.mass
+                and p.site == cur.site)
+
+    def _draw_knock(self, surf):
+        """Ghost of the old orbit, the new orbit, and the planet's trail."""
+        ui, eph, k = self.app.ui, self.eph, self.knock
+        b = k["body"]
+        pos, pp = self._knock_positions()
+        col = BODIES[b].color
+        if k["old_rel"] is not None:
+            pts = self.cam.to_screen(k["old_rel"] + pp)
+            ghost = lerp_color(BG, col, 0.55)
+            for i in range(0, len(pts) - 1, 4):                     # dashed
+                seg = pts[i:i + 3]
+                if len(seg) >= 2:
+                    draw_polyline(surf, seg, ghost, 1)
+            lp = pts[len(pts) // 8]
+            ui.blit(surf, "OLD ORBIT", (lp[0] + ui.px(6), lp[1]), "tiny", ghost, True)
+        if k["kind"] == "knocked" and eph.alive[b]:
+            new = eph.orbit_polyline(b, self.world_t, 360)
+            if new is not None:
+                pts = self.cam.to_screen(new + pp)
+                draw_polyline(surf, pts, lerp_color(BG, GOLD, 0.8), 2)
+                lp = pts[int(len(pts) * 0.6)]
+                ui.blit(surf, "NEW ORBIT", (lp[0] + ui.px(6), lp[1]), "tiny", GOLD, True)
+        if len(k["trail"]) > 1:
+            pts = self.cam.to_screen(np.array(k["trail"]) + pp)
+            n = len(pts)
+            step = max(1, n // 40)
+            for i in range(0, n - 1, step):
+                f = i / max(1, n - 1)
+                draw_polyline(surf, pts[i:i + step + 1], lerp_color(BG, GOLD, 0.25 + 0.75 * f), 2)
+
+    def _draw_runaways(self, surf):
+        ui = self.app.ui
+        w, h = surf.get_size()
+        for run in self.runaways:
+            p = self.cam.to_screen(run.r)
+            if not (-50 < p[0] < w + 50 and -50 < p[1] < h + 50):
+                continue
+            r = max(2, int(body_px(ui, run.body, self.eph.radius[run.body], self.cam.scale)))
+            pygame.draw.circle(surf, BODIES[run.body].color, (int(p[0]), int(p[1])), r)
+            ui.blit(surf, BODIES[run.body].name, (p[0] + r + ui.px(5), p[1] - r - ui.px(13)), "small",
+                    GOLD if run.body == self.T else DIM, bold=run.body == self.T)
+
+    def _draw_preview(self, surf):
+        """The tracking line.  Always drawn: while a fresh one is being
+        computed, the last one is moved to the current launch point and
+        turned by the change in aim, so it follows the controls instantly.
+        Dots mark the same round times as the target's path ("+30 d")."""
+        ui = self.app.ui
+        pv = self.preview_shown
+        if pv is None:
+            return
+        ts, rs, vs = pv.path()
+        if len(ts) < 2:
+            return
+        cur = self._params()
+        current = self._preview_current(pv, cur)
+        if current:
+            pts_w = rs
+            shift = None
+        else:
+            origin = launch_states(self.eph, cur.t0, [cur.angle], cur.speed, cur.mass, cur.site)[0][0]
+            rot = (self.angle + prograde_angle(self.eph, self.t_launch, self.site)) - pv.world_angle
+            rot = (rot + math.pi) % (2 * math.pi) - math.pi
+            rel = rs - pv.origin
+            c, s = (math.cos(rot), math.sin(rot)) if abs(rot) < math.radians(25) else (1.0, 0.0)
+            rel = np.stack([c * rel[:, 0] - s * rel[:, 1], s * rel[:, 0] + c * rel[:, 1]], axis=1)
+            pts_w = rel + origin
+            shift = (c, s, pv.origin, origin)
+        pts = self.cam.to_screen(pts_w)
+        n = len(pts)
+        fade_from = 0.7
+        chunk = max(2, n // 32)
+        span = max(ts[-1] - ts[0], 1.0)
+        for i in range(0, n - 1, chunk - 1):
+            f = (ts[min(i, n - 1)] - ts[0]) / span
+            col = lerp_color(TRAJ_A, TRAJ_B, f)
+            a = 1.0 if f < fade_from else max(0.0, 1.0 - (f - fade_from) / (1 - fade_from))
+            if not current:
+                a *= 0.8
+            draw_polyline(surf, pts[i:i + chunk], lerp_color(BG, col, a), 2 if a > 0.6 else 1)
+        step = getattr(self, "aim_tick_step", 0.0)
+        if step > 0:
+            for tt in np.arange(ts[0] + step, ts[-1], step)[:12]:
+                pw = hermite(ts, rs, vs, tt)
+                if shift is not None:
+                    c, s, o0, o1 = shift
+                    d = pw - o0
+                    pw = np.array([c * d[0] - s * d[1], s * d[0] + c * d[1]]) + o1
+                p = self.cam.to_screen(pw)
+                pygame.draw.circle(surf, (235, 240, 255), (int(p[0]), int(p[1])), ui.px(4))
+                ui.blit(surf, self._tick_label(tt - ts[0]), (p[0] + ui.px(7), p[1] - ui.px(16)), "tiny",
+                        (235, 240, 255))
+
+    @staticmethod
+    def _tick_step(span: float) -> float:
+        """A round time step giving about 4-6 marks over `span` seconds."""
+        for d in (1 / 24, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 50, 100, 200, 365.25, 730.5, 1826.25, 3652.5):
+            if span / (d * DAY) <= 6:
+                return d * DAY
+        return 7305 * DAY
+
+    @staticmethod
+    def _tick_label(dt: float) -> str:
+        if dt < 2 * DAY:
+            return f"+{dt / 3600:.0f} h"
+        if dt < 2 * YEAR:
+            return f"+{dt / DAY:.0f} d"
+        return f"+{dt / YEAR:.1f} y"
+
+    def _draw_track(self, surf, body: int, t_from: float, t_to: float, t0: float, step: float,
+                    color, arrows: bool = True, labels: bool = True, solid: bool = False):
+        """A body's path between two times: dashed, with arrowheads showing
+        which way it moves, and dots at round times after t0 ("+30 d")."""
+        ui, eph = self.app.ui, self.eph
+        if not eph.alive[body] or t_to <= t_from:
+            return
+        n = 240
+        ts = np.linspace(t_from, t_to, n)
+        pts = self.cam.to_screen(eph.positions(ts)[:, body])
+        if solid:
+            draw_polyline(surf, pts, color, 2)
+        else:
+            for i in range(0, n - 1, 4):
+                draw_polyline(surf, pts[i:i + 3], color, 2)
+        if arrows:
+            seg = np.hypot(*(pts[1:] - pts[:-1]).T)
+            cum = np.concatenate([[0.0], np.cumsum(seg)])
+            gap = ui.px(90)
+            for target in np.arange(gap * 0.6, cum[-1], gap):
+                i = int(np.searchsorted(cum, target))
+                if i <= 0 or i >= n:
+                    continue
+                p, q = pts[i - 1], pts[i]
+                d = q - p
+                L = float(np.hypot(*d))
+                if L <= 0 or not (0 <= q[0] < surf.get_width() and 0 <= q[1] < surf.get_height()):
+                    continue
+                u = d / L
+                k = ui.px(9)
+                left = q - k * u + 0.6 * k * np.array([-u[1], u[0]])
+                right = q - k * u - 0.6 * k * np.array([-u[1], u[0]])
+                pygame.draw.polygon(surf, color, [tuple(q), tuple(left), tuple(right)])
+        if labels and step > 0:
+            first = t0 + step * math.ceil((t_from - t0) / step + 1e-9)
+            for tt in np.arange(first, t_to + 1.0, step)[:12]:
+                p = self.cam.to_screen(eph.positions(tt)[body])
+                if not (0 <= p[0] < surf.get_width() and 0 <= p[1] < surf.get_height()):
+                    continue
+                pygame.draw.circle(surf, color, (int(p[0]), int(p[1])), ui.px(4))
+                pygame.draw.circle(surf, BG, (int(p[0]), int(p[1])), ui.px(2))
+                ui.blit(surf, self._tick_label(tt - t0), (p[0] + ui.px(7), p[1] + ui.px(3)), "tiny", color)
