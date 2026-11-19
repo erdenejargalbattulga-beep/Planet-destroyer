@@ -16,6 +16,7 @@ from ui import (
     DIM,
     FAINT,
     GOLD,
+    WARN,
     PANEL,
     PANEL_EDGE,
     TEXT,
@@ -147,8 +148,19 @@ class LevelSelectScene(Scene):
             pygame.draw.circle(surf, b.color, pc, pr)
             ui.blit(surf, f"{i + 1}  {b.name.upper()}", (rect.x + ui.px(84), rect.y + ui.px(20)),
                     "h2", TEXT, True)
+            
+
+            extra = 0
+            if i == 0:                      # first level: the tutorial
+                ui.blit(surf, "TUTORIAL LEVEL", (rect.x + ui.px(84), rect.y + ui.px(46)),
+                        "small", WARN, True)
+                extra = ui.px(18)           # push the description down a little
             for k, line in enumerate(ui.wrap(lv.blurb, "small", rect.w - ui.px(100))[:4]):
-                ui.blit(surf, line, (rect.x + ui.px(84), rect.y + ui.px(48) + k * ui.px(17)), "small", DIM)
+                ui.blit(surf, line, (rect.x + ui.px(84), rect.y + ui.px(48) + extra + k * ui.px(17)),
+                        "small", DIM)
+
+            
+
             best = self.app.save.best.get(b.name, 0)
             draw_stars(surf, ui, (rect.x + ui.px(52), rect.bottom - ui.px(24)), stars_for(lv, best), 8)
             ui.blit(surf, f"best {best:,}" if best else "not broken yet",

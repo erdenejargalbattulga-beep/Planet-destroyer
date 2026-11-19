@@ -7,6 +7,8 @@ import time
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Tuple
 
+from screens.tutorial import Tutorial
+
 import numpy as np
 import pygame
 
@@ -151,6 +153,7 @@ class PlayScene(Scene):
         self.layout()
         self.view_overview(snap=True)
         self._invalidate()
+        self.tutorial = Tutorial(self) if level_index == 0 else None
 
     # ----------------------------------------------------------- widgets
 
@@ -1059,6 +1062,8 @@ class PlayScene(Scene):
     # ----------------------------------------------------------- update
 
     def update(self, dt):
+        if self.tutorial is not None:
+            self.tutorial.update()
         if self.state != "knockout":
             encounter = (self.state == "flight" and len(getattr(self, "segments", [])) > 1
                          and self.play_seg == len(self.segments) - 1)
@@ -1066,6 +1071,8 @@ class PlayScene(Scene):
         else:
             # Pull back quickly to show the whole scene, then follow gently.
             self.cam.update(dt, 7.0 if self.knock["age"] < 1.2 else 3.5)
+        for ex, _ in self.effects:
+            ex.update(dt)
         for ex, _ in self.effects:
             ex.update(dt)
         self.effects = [(e, a) for e, a in self.effects if not e.done]
@@ -1143,11 +1150,13 @@ class PlayScene(Scene):
         if self.knock is not None:
             self._draw_knock(surf)
         self._draw_runaways(surf)
+
         if self.state == "aim":
             self._draw_history(surf)
             self._draw_aim_layer(surf, scr)
         elif self.state in ("flight", "outcome"):
             self._draw_flight_layer(surf)
+
         for ex, anchor in self.effects:
             ex.draw(surf, self.cam.to_screen(anchor()))
         if self.banner is not None:
@@ -1157,12 +1166,16 @@ class PlayScene(Scene):
         if self.flash > 0.02:
             ui.veil(surf, (255, 240, 220, 200 * self.flash ** 2))
         self._draw_topbar(surf)
+
         if self.state == "aim":
             self._draw_panel(surf)
         else:
             self._draw_flight_panel(surf)
+        if self.tutorial is not None and self.state == "aim": #ВОТ ЗДЕСЬ ВСТАВИЛА
+            self.tutorial.draw(surf)
         if self.state == "result" and self.result is not None:
             self._draw_result(surf)
+
         if self.paused:
             self._draw_pause(surf)
         text, until = self.toast
