@@ -26,9 +26,8 @@ from ui import (ACCENT, BG, Button, DIM, FAINT, GOLD, PANEL, PANEL_EDGE, TEXT, W
                 draw_star, draw_stars)
 from screens.base import Scene
 
-# =============================================================================
+
 # Video background
-# =============================================================================
 
 VIDEO_NAMES = ("Background.mp4", "Background_1.mp4")
 DECODE_SIZE = (1280, 720)          # decoded size; scaled to the window when drawn
