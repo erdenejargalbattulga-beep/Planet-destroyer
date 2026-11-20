@@ -171,13 +171,8 @@ def get_background() -> MenuBackground:
         _BACKGROUND = MenuBackground()
     return _BACKGROUND
 
-
-# =============================================================================
-# Drawing helpers
-# =============================================================================
-
+# This Is For Drawing Helpers
 _SHADES: dict = {}
-
 
 def _shade(size):
     """Dark gradient on the left (behind title/buttons) and the bottom; cached per size."""
@@ -235,9 +230,8 @@ def glow_text(ui, surf, s, pos, size, color, glow=ACCENT, spacing=0):
     return img.get_width() - pad * 2, img.get_height() - pad * 2
 
 
-# =============================================================================
-# Menu button (glass panel with a sliding accent bar)
-# =============================================================================
+
+# Menu button like the glass panel with a sliding accent bar
 
 class MenuButton:
     def __init__(self, label: str, on_click, primary: bool = False):
@@ -286,10 +280,7 @@ class MenuButton:
             pygame.draw.lines(surf, tint, False, [(cx - k, cy - k), (cx, cy), (cx - k, cy + k)],
                               max(2, ui.px(2)))
 
-
-# =============================================================================
-# Title screen
-# =============================================================================
+# This Is For Title Screen
 
 class TitleScene(Scene):
     def __init__(self, app):
@@ -371,7 +362,7 @@ class TitleScene(Scene):
                 px = int(x + f * lw)
                 pygame.draw.line(surf, c, (px, line_y), (px + 2, line_y), lt)
 
-        spaced(ui, surf, "A TALE OF SURVIVAL, HOPE, AND WHAT REMAINS",
+        spaced(ui, surf, "Real Orbits. Real Gravity. Destroy The Solar System",
                (x, line_y + ui.px(16)), "small", DIM, False, 3)
         for b in self.buttons:
             b.draw(surf, ui)
@@ -388,10 +379,7 @@ class TitleScene(Scene):
         if self.age < 0.7:                              # fade in from black
             ui.veil(surf, (0, 0, 0, int(255 * (1 - self.age / 0.7) ** 2)))
 
-
-# =============================================================================
-# Level select
-# =============================================================================
+# This Is For The Level Select
 
 class LevelSelectScene(Scene):
     def __init__(self, app):
