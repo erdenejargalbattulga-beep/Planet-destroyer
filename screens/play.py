@@ -98,7 +98,7 @@ from screens.base import Scene
 
 
 class PlayScene(Scene):
-    """One level: choose a launch site, aim by hand, fire, learn from the miss."""
+    """One Level: Choose A Launch Site, Aim By Hand, Fire, Learn From The Miss."""
 
     def __init__(self, app, level_index: int):
         super().__init__(app)

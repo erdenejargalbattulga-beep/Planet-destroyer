@@ -372,7 +372,7 @@ class TitleScene(Scene):
             draw_star(surf, (x + ui.px(10), fy), ui.px(10), True)
             ui.blit(surf, f"{stars} / {3 * len(LEVELS)}", (x + ui.px(28), fy), "body", GOLD, True,
                     "midleft")
-        ui.blit(surf, "Real orbits  -  real gravity  -  every shot integrated through every planet",
+        ui.blit(surf, "Real orbits  -  Real gravity  -  Every Shot Integrated Through Every Planet",
                 (r.right - ui.px(28), fy), "tiny", FAINT, anchor="midright")
 
         if self.age < 0.7:                              # fade in from black
