@@ -1073,8 +1073,6 @@ class PlayScene(Scene):
             self.cam.update(dt, 7.0 if self.knock["age"] < 1.2 else 3.5)
         for ex, _ in self.effects:
             ex.update(dt)
-        for ex, _ in self.effects:
-            ex.update(dt)
         self.effects = [(e, a) for e, a in self.effects if not e.done]
         self.flash = max(0.0, self.flash - dt * 2.2)
         if self.banner is not None:
