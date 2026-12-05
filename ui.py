@@ -3,6 +3,7 @@ drawing the solar system.
 """
 from __future__ import annotations
 
+import os
 import math
 import random
 import re
@@ -844,6 +845,9 @@ def body_px(ui: UI, body: int, radius_m: float, scale: float) -> float:
         exag = 11.0 * ui.scale
     return max(exag, radius_m * scale)
 
+ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "planets")
+SPRITE_FILL = {SUN: 0.68, SATURN: 0.55}  # how much of the PNG the planet fills
+DEFAULT_FILL = 0.78
 
 class WorldView:
     """Draws stars, orbits, the Sun and planets for a camera and a time."""
@@ -853,6 +857,8 @@ class WorldView:
         self.stars = None
         self.glow = {}
         self.orbits = {}
+        self.sprite_src = {}
+        self.sprites = {}
 
     def _starfield(self, size):
         if self.stars is not None and self.stars.get_size() == size:
@@ -885,6 +891,28 @@ class WorldView:
                 a = int(3 + 60 * (1 - k / 16) ** 1.6)
                 pygame.draw.circle(img, (255, 186, 70, a), (size // 2, size // 2), int(rr))
             self.glow[r] = img
+        return img
+
+    def _sprite(self, b: int, ir: int):
+        name = BODIES[b].name.lower()
+        src = self.sprite_src.get(name)
+        if src is None:
+            try:
+                src = pygame.image.load(os.path.join(ASSET_DIR, name + ".png")).convert_alpha()
+            except Exception:
+                src = False                      # missing file: use the old circle
+            self.sprite_src[name] = src
+        if not src:
+            return None
+        size = int(2 * ir / SPRITE_FILL.get(b, DEFAULT_FILL))
+        if size < 4 or size > 4000:
+            return None
+        img = self.sprites.get((name, size))
+        if img is None:
+            if len(self.sprites) > 300:
+                self.sprites.clear()
+            img = pygame.transform.smoothscale(src, (size, size))
+            self.sprites[(name, size)] = img
         return img
 
     def _orbit(self, eph: Ephemeris, body: int, t: float):
@@ -948,13 +976,24 @@ class WorldView:
                 if math.hypot(x - scr[EARTH, 0], y - scr[EARTH, 1]) < re + r + 2:
                     continue
             ix, iy, ir = int(x), int(y), max(1, int(r))
-            if b == SUN and ir < 1500:
+            if b == SUN and ir < 1500 and self._sprite(b, ir) is None:
                 g = self._sun_glow(ir)
                 surf.blit(g, g.get_rect(center=(ix, iy)))
-            if b == SATURN:
-                pygame.draw.circle(surf, (196, 180, 140), (ix, iy), int(ir * 2.0), max(1, int(ir * 0.32)))
-            pygame.draw.circle(surf, BODIES[b].color, (ix, iy), ir)
-            if ir >= 6 and b != SUN:      # a little shading for a sense of volume
+            sprite = self._sprite(b, ir)
+            if sprite is not None:
+                surf.blit(sprite, sprite.get_rect(center=(ix, iy)))
+            else:
+                if b == SATURN:
+                    pygame.draw.circle(surf, (196, 180, 140), (ix, iy), int(ir * 2.0), max(1, int(ir * 0.32)))
+                pygame.draw.circle(surf, BODIES[b].color, (ix, iy), ir)
+                if ir >= 6 and b != SUN:
+                    sun_dir = scr[SUN] - scr[b]
+                    n = math.hypot(*sun_dir) or 1.0
+                    off = (-sun_dir[0] / n * ir * 0.35, -sun_dir[1] / n * ir * 0.35)
+                    shade = lerp_color(BODIES[b].color, BG, 0.45)
+                    pygame.draw.circle(surf, shade, (int(ix + off[0]), int(iy + off[1])), int(ir * 0.82))
+                    pygame.draw.circle(surf, BODIES[b].color, (ix, iy), ir, max(1, ir // 6))      # a little shading for a sense of volume
+                ...      # a little shading for a sense of volume
                 sun_dir = scr[SUN] - scr[b]
                 n = math.hypot(*sun_dir) or 1.0
                 off = (-sun_dir[0] / n * ir * 0.35, -sun_dir[1] / n * ir * 0.35)
