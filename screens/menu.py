@@ -436,9 +436,13 @@ class LevelSelectScene(Scene):
             ui.panel(surf, rect, PANEL, 225, ACCENT if i == self.hover else PANEL_EDGE)
             pr = ui.px(14 + 5 * max(0.0, math.log10(b.radius / 1e6)))
             pc = (rect.x + ui.px(44), rect.y + ui.px(46))
-            if lv.target == SATURN:
-                pygame.draw.circle(surf, (196, 180, 140), pc, int(pr * 1.8), max(1, int(pr * 0.25)))
-            pygame.draw.circle(surf, b.color, pc, pr)
+            sprite = self.app.world._sprite(lv.target, int(pr * 1.2))
+            if sprite is not None:
+                surf.blit(sprite, sprite.get_rect(center=pc))
+            else:                                       # no sprite file: the old circles
+                if lv.target == SATURN:
+                    pygame.draw.circle(surf, (196, 180, 140), pc, int(pr * 1.8), max(1, int(pr * 0.25)))
+                pygame.draw.circle(surf, b.color, pc, pr)
             ui.blit(surf, f"{i + 1}  {b.name.upper()}", (tx, rect.y + ui.px(20)), "h2", TEXT, True)
             extra = 0
             if i == 0:                                  # first level: the tutorial

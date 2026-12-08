@@ -23,11 +23,16 @@ from physics import (
     Ephemeris,
     JUPITER,
     MARS,
+    MERCURY,      
     MOON,
     N_BODIES,
+    NEPTUNE,     
     ORBIT_OF_BODY,
+    PLUTO,        
     SATURN,
     SUN,
+    URANUS,       
+    VENUS,        
     YEAR,
     _EMB,
     t_to_date,
@@ -846,8 +851,14 @@ def body_px(ui: UI, body: int, radius_m: float, scale: float) -> float:
     return max(exag, radius_m * scale)
 
 ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "planets")
+PLANET_STYLE = os.environ.get("PLANET_STYLE", "hybrid").strip().lower()
 SPRITE_FILL = {SUN: 0.68, SATURN: 0.55}  # how much of the PNG the planet fills
 DEFAULT_FILL = 0.78
+
+SPIN = True        # False = planets stay still
+# Seconds per full turn. A negative number spins the planet backwards.
+SPIN_SECONDS = {SUN: 45.0, MERCURY: 80.0, VENUS: -100.0, EARTH: 20.0, MOON: 60.0, MARS: 20.0,
+                JUPITER: 9.0, SATURN: 10.0, URANUS: 16.0, NEPTUNE: 14.0, PLUTO: 70.0}
 
 class WorldView:
     """Draws stars, orbits, the Sun and planets for a camera and a time."""
@@ -859,6 +870,7 @@ class WorldView:
         self.orbits = {}
         self.sprite_src = {}
         self.sprites = {}
+        self.spin_src = {}
 
     def _starfield(self, size):
         if self.stars is not None and self.stars.get_size() == size:
@@ -893,27 +905,66 @@ class WorldView:
             self.glow[r] = img
         return img
 
+    def _spin_frames(self, name: str):
+        """The frames of a planet's spin sheet (<name>_spin.png), or False if it has none."""
+        frames = self.spin_src.get(name)
+        if frames is None:
+            frames = False
+            try:
+                for folder in (os.path.join(ASSET_DIR, PLANET_STYLE), ASSET_DIR):
+                    path = os.path.join(folder, name + "_spin.png")
+                    if os.path.exists(path):
+                        sheet = pygame.image.load(path).convert_alpha()
+                        h = sheet.get_height()
+                        n = sheet.get_width() // h
+                        if n >= 2:
+                            frames = [sheet.subsurface((i * h, 0, h, h)) for i in range(n)]
+                        break
+            except Exception:
+                frames = False
+            self.spin_src[name] = frames
+        return frames
+ 
     def _sprite(self, b: int, ir: int):
         name = BODIES[b].name.lower()
         src = self.sprite_src.get(name)
         if src is None:
             try:
-                src = pygame.image.load(os.path.join(ASSET_DIR, name + ".png")).convert_alpha()
+                src = None
+                for folder in (os.path.join(ASSET_DIR, PLANET_STYLE), ASSET_DIR):
+                    path = os.path.join(folder, name + ".png")
+                    if os.path.exists(path):
+                        src = pygame.image.load(path).convert_alpha()
+                        break
+                if src is None:
+                    src = False                  # missing file: use the old circle
             except Exception:
-                src = False                      # missing file: use the old circle
+                src = False
             self.sprite_src[name] = src
         if not src:
             return None
+        frame, k = src, 0
+        frames = self._spin_frames(name) if SPIN else None
+        if frames:                               # pick the spin frame for this moment
+            period = SPIN_SECONDS.get(b, 30.0)
+            k = int(time.monotonic() / abs(period) * len(frames)) % len(frames)
+            if period < 0:
+                k = -k % len(frames)             # negative period = spins the other way
+            frame = frames[k]
         size = int(2 * ir / SPRITE_FILL.get(b, DEFAULT_FILL))
         if size < 4 or size > 4000:
             return None
-        img = self.sprites.get((name, size))
+        img = self.sprites.get((name, size, k))
         if img is None:
-            if len(self.sprites) > 300:
+            if len(self.sprites) > 2500:
                 self.sprites.clear()
-            img = pygame.transform.smoothscale(src, (size, size))
-            self.sprites[(name, size)] = img
+            if PLANET_STYLE in ("pixel", "hybrid"):
+                img = pygame.transform.scale(frame, (size, size))        # crisp pixels
+            else:
+                img = pygame.transform.smoothscale(frame, (size, size))
+            self.sprites[(name, size, k)] = img
         return img
+ 
 
     def _orbit(self, eph: Ephemeris, body: int, t: float):
         key = (eph.version, body, int(t // (15 * DAY)))
@@ -993,7 +1044,7 @@ class WorldView:
                     shade = lerp_color(BODIES[b].color, BG, 0.45)
                     pygame.draw.circle(surf, shade, (int(ix + off[0]), int(iy + off[1])), int(ir * 0.82))
                     pygame.draw.circle(surf, BODIES[b].color, (ix, iy), ir, max(1, ir // 6))      # a little shading for a sense of volume
-                ...      # a little shading for a sense of volume
+                 # a little shading for a sense of volume
                 sun_dir = scr[SUN] - scr[b]
                 n = math.hypot(*sun_dir) or 1.0
                 off = (-sun_dir[0] / n * ir * 0.35, -sun_dir[1] / n * ir * 0.35)
