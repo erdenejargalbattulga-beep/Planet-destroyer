@@ -2,7 +2,7 @@
 drawing the solar system.
 """
 from __future__ import annotations
-
+from back import SpaceBackground
 import os
 import math
 import random
@@ -58,6 +58,8 @@ TRAJ_A = (96, 196, 255)
 TRAJ_B = (255, 120, 220)
 
 FONT_NAMES = "segoeui,helveticaneue,helvetica,arial,dejavusans,liberationsans,freesans"
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
+FONT_FILES = {False: "Inter-Regular.otf", True: "Inter-Bold.otf"}
 
 
 def enable_hidpi() -> float:
@@ -101,12 +103,17 @@ class UI:
         f = self.fonts.get(key)
         if f is None:
             pts = self.px(self.SIZES[size])
+            path = os.path.join(FONT_DIR, FONT_FILES[bool(bold)])
             try:
-                f = pygame.font.SysFont(FONT_NAMES, pts, bold=bold)
+                f = pygame.font.Font(path, pts)              # the bundled Inter font
             except Exception:
-                f = pygame.font.Font(None, int(pts * 1.3))
+                try:
+                    f = pygame.font.SysFont(FONT_NAMES, pts, bold=bold)   # old behaviour
+                except Exception:
+                    f = pygame.font.Font(None, int(pts * 1.3))
             self.fonts[key] = f
         return f
+ 
 
     def text(self, s: str, size: str = "body", color=TEXT, bold: bool = False):
         key = (s, size, color, bold)
@@ -843,11 +850,13 @@ def orbit_screen_points(eph: "Ephemeris", body: int, t: float, cam: "Camera", or
     return scr
 
 
+PLANET_SIZE = 1.0     # one knob: 1.0 = new default, 1.5 = even bigger, 0.8 = smaller
+
 def body_px(ui: UI, body: int, radius_m: float, scale: float) -> float:
     """On-screen radius: logarithmically exaggerated, never smaller than true."""
-    exag = (2.2 + 2.4 * max(0.0, math.log10(radius_m / 1e6))) * ui.scale
+    exag = (7.0 + 5.0 * max(0.0, math.log10(radius_m / 1e6))) * ui.scale * PLANET_SIZE
     if body == SUN:
-        exag = 11.0 * ui.scale
+        exag = 22.0 * ui.scale * PLANET_SIZE
     return max(exag, radius_m * scale)
 
 ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "planets")
@@ -856,6 +865,7 @@ SPRITE_FILL = {SUN: 0.68, SATURN: 0.55}  # how much of the PNG the planet fills
 DEFAULT_FILL = 0.78
 
 SPIN = True        # False = planets stay still
+SPIN_STEPS = 90        # how many angles the fallback turn is split into (more = smoother)
 # Seconds per full turn. A negative number spins the planet backwards.
 SPIN_SECONDS = {SUN: 45.0, MERCURY: 80.0, VENUS: -100.0, EARTH: 20.0, MOON: 60.0, MARS: 20.0,
                 JUPITER: 9.0, SATURN: 10.0, URANUS: 16.0, NEPTUNE: 14.0, PLUTO: 70.0}
@@ -865,32 +875,12 @@ class WorldView:
 
     def __init__(self, app):
         self.app = app
-        self.stars = None
+        self.back = SpaceBackground()
         self.glow = {}
         self.orbits = {}
         self.sprite_src = {}
         self.sprites = {}
         self.spin_src = {}
-
-    def _starfield(self, size):
-        if self.stars is not None and self.stars.get_size() == size:
-            return self.stars
-        surf = pygame.Surface(size)
-        surf.fill(BG)
-        rng = random.Random(11)
-        w, h = size
-        # A faint band, then stars.
-        for _ in range(w * h // 1800):
-            x, y = rng.randrange(w), rng.randrange(h)
-            band = math.exp(-((y - h * 0.55 - (x - w / 2) * 0.25) / (h * 0.18)) ** 2)
-            b = int(rng.uniform(40, 120) + 110 * band * rng.random())
-            tint = rng.choice([(1, 1, 1), (1, 0.92, 0.82), (0.82, 0.9, 1)])
-            surf.set_at((x, y), tuple(min(255, int(b * c)) for c in tint))
-        for _ in range(w * h // 40000):
-            x, y = rng.randrange(1, w - 1), rng.randrange(1, h - 1)
-            pygame.draw.circle(surf, (210, 220, 255), (x, y), 1)
-        self.stars = surf
-        return surf
 
     def _sun_glow(self, r: int):
         r = max(4, min(220, int(r) // 2 * 2))
@@ -943,14 +933,20 @@ class WorldView:
             self.sprite_src[name] = src
         if not src:
             return None
-        frame, k = src, 0
+        frame, k, angle = src, 0, 0.0
         frames = self._spin_frames(name) if SPIN else None
-        if frames:                               # pick the spin frame for this moment
+        if frames:                               # a real spin sheet: pick the frame for this moment
             period = SPIN_SECONDS.get(b, 30.0)
             k = int(time.monotonic() / abs(period) * len(frames)) % len(frames)
             if period < 0:
                 k = -k % len(frames)             # negative period = spins the other way
             frame = frames[k]
+        elif SPIN and b != SATURN:               # no sheet: turn the flat picture (not Saturn's rings)
+            period = SPIN_SECONDS.get(b, 30.0)
+            k = int(time.monotonic() / abs(period) * SPIN_STEPS) % SPIN_STEPS
+            if period < 0:
+                k = -k % SPIN_STEPS
+            angle = -360.0 * k / SPIN_STEPS
         size = int(2 * ir / SPRITE_FILL.get(b, DEFAULT_FILL))
         if size < 4 or size > 4000:
             return None
@@ -962,9 +958,10 @@ class WorldView:
                 img = pygame.transform.scale(frame, (size, size))        # crisp pixels
             else:
                 img = pygame.transform.smoothscale(frame, (size, size))
+            if angle and size <= 700:                                     # turn it (skip huge zoomed-in ones)
+                img = pygame.transform.rotate(img, angle)
             self.sprites[(name, size, k)] = img
         return img
- 
 
     def _orbit(self, eph: Ephemeris, body: int, t: float):
         key = (eph.version, body, int(t // (15 * DAY)))
@@ -981,7 +978,7 @@ class WorldView:
         """offsets: how far each body has been pulled off its orbit right now
         (the bodies are drawn there; their orbit lines stay put)."""
         ui = self.app.ui
-        surf.blit(self._starfield(surf.get_size()), (0, 0))
+        self.back.draw(surf)
         clip = surf.get_clip()
         surf.set_clip(cam.rect)
         P = eph.positions(t)
@@ -1044,13 +1041,6 @@ class WorldView:
                     shade = lerp_color(BODIES[b].color, BG, 0.45)
                     pygame.draw.circle(surf, shade, (int(ix + off[0]), int(iy + off[1])), int(ir * 0.82))
                     pygame.draw.circle(surf, BODIES[b].color, (ix, iy), ir, max(1, ir // 6))      # a little shading for a sense of volume
-                 # a little shading for a sense of volume
-                sun_dir = scr[SUN] - scr[b]
-                n = math.hypot(*sun_dir) or 1.0
-                off = (-sun_dir[0] / n * ir * 0.35, -sun_dir[1] / n * ir * 0.35)
-                shade = lerp_color(BODIES[b].color, BG, 0.45)
-                pygame.draw.circle(surf, shade, (int(ix + off[0]), int(iy + off[1])), int(ir * 0.82))
-                pygame.draw.circle(surf, BODIES[b].color, (ix, iy), ir, max(1, ir // 6))
             if b == target:
                 pulse = 0.5 + 0.5 * math.sin(time.monotonic() * 4)
                 rr = ir + ui.px(9 + 3 * pulse)

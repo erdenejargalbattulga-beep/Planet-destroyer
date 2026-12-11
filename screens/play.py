@@ -72,6 +72,7 @@ from ui import (
     PANEL_EDGE,
     SI_MASS,
     SI_SPEED,
+    SPIN_SECONDS,
     SPEED_REFS,
     Slider,
     TEXT,
@@ -1417,8 +1418,18 @@ class PlayScene(Scene):
         # Target and shots left.
         b = BODIES[T]
         y = card.y + ui.px(12)
-        pygame.draw.circle(surf, b.color, (x + ui.px(8), y + ui.px(11)), ui.px(7))
-        ui.blit(surf, b.name, (x + ui.px(22), y), "h2", TEXT, True)
+        ir = ui.px(13)                                    # icon radius: bigger than the old dot
+        ic = (x + ir, y + ui.px(11))
+        sprite = self.app.world._sprite(T, ir)            # the same PNG used on the map
+        if sprite is not None:
+            if not self.app.world._spin_frames(b.name.lower()):      # no spin sheet: turn it slowly
+                period = SPIN_SECONDS.get(T, 30.0)
+                angle = (time.monotonic() / abs(period) * 360.0) % 360.0
+                sprite = pygame.transform.rotozoom(sprite, angle if period < 0 else -angle, 1.0)
+            surf.blit(sprite, sprite.get_rect(center=ic))
+        else:                                             # no PNG: old dot
+            pygame.draw.circle(surf, b.color, ic, ui.px(7))
+        ui.blit(surf, b.name, (x + 2 * ir + ui.px(8), y), "h2", TEXT, True)
         for k in range(SHOTS_PER_LEVEL):
             filled = k < self.shots_left
             c = (right - ui.px(6) - k * ui.px(16), y + ui.px(11))
