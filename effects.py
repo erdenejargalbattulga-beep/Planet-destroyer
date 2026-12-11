@@ -89,7 +89,12 @@ class Banner:
         if a <= 0:
             return
         col = lerp_color(BG, self.color, a)
-        ui.blit(surf, self.title, center, "big", col, bold=True, anchor="center")
+        # The title slams in: starts big and snaps down to size.
+        pop = 1.0 + 0.8 * max(0.0, 1 - self.age / 0.2) ** 2
+        img = ui.text(self.title, "big", col, True)
+        if pop > 1.01:
+            img = pygame.transform.smoothscale(img, (int(img.get_width() * pop), int(img.get_height() * pop)))
+        surf.blit(img, img.get_rect(center=(int(center[0]), int(center[1]))))
         if self.sub:
             ui.blit(surf, self.sub, (center[0], center[1] + ui.px(36)), "h2",
                     lerp_color(BG, TEXT, a), anchor="center")

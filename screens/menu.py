@@ -288,7 +288,7 @@ class TitleScene(Scene):
         self.age = 0.0
         self.focus = 0
         self.buttons = [
-            MenuButton("PLAY", lambda: app.show_levels(), primary=True),
+            MenuButton("PLAY", lambda: app.play(0), primary=True),
             MenuButton("HOW TO PLAY", lambda: app.show_help()),
             MenuButton("QUIT", app.quit),
         ]

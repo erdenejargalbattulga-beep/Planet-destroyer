@@ -94,6 +94,7 @@ from ui import (
     pick_unit,
 )
 from effects import Banner, Explosion
+from juice import FloatText, Shockwave, blit_glow, draw_comet, draw_damage
 from screens.base import Scene
 
 
@@ -144,6 +145,7 @@ class PlayScene(Scene):
         self.result = None
         self.result_rate = 1.5 * DAY
         self.paused = False
+        self.help_open= (level_index==0)
         self.toast = ("", 0.0)
         self.world_t = self.t_launch
         self.overlay_buttons: List[Button] = []
@@ -153,7 +155,14 @@ class PlayScene(Scene):
         self.layout()
         self.view_overview(snap=True)
         self._invalidate()
-        self.tutorial = Tutorial(self) if level_index == 0 else None
+        self.sling = None                     # where a slingshot pull started (screen px)
+        self.fx: List = []                    # shockwaves and floating callouts
+        self.hitstop = 0.0                    # freeze-frame on impact (s)
+        self.slowmo = 0.0                     # slow motion after a planet shatters (s)
+        self.dmg_dir: Dict[int, Tuple[float, float]] = {}   # impact side, screen coords
+        self.assists: List[Tuple[float, int]] = []          # (time, body) gravity assists
+        self.sling_pos = None
+        self.tutorial = None                  # simple mode: no step-by-step text
 
     # ----------------------------------------------------------- widgets
 
@@ -176,11 +185,61 @@ class PlayScene(Scene):
         self.btn_station = Button("STATION", self.start_placing, "normal", hint="P", size="small")
         self.btn_fire = Button("FIRE", self.fire, "fire", hint="Space", size="h2")
         self.btn_menu = Button("MENU", self.open_pause, "ghost", hint="Esc", size="small")
-        self.btn_help = Button("HELP", app.show_help, "ghost", hint="H", size="small")
+        self.btn_help = Button("HELP", self.open_help, "ghost", hint="H", size="small")
+
+        self.btn_help_close = Button(
+            "GOT IT — LET'S PLAY",
+            self.close_help,
+            "primary",
+            size="h2"
+        )
         self.widgets = ([self.speed_slider, self.mass_slider, self.dial, self.btn_wait,
                          self.btn_earth, self.btn_station, self.btn_fire] + self.btn_date)
 
     def layout(self):
+        """Simple mode: the map fills the window.  A small floating card in the
+        top-right shows the target, your shot and the last miss; pause and
+        help are icons top-left.  Aiming is a slingshot drag on the map."""
+        ui = self.app.ui
+        r = self.app.screen.get_rect()
+        self.top_h = 0
+        self.cam.rect = pygame.Rect(0, 0, r.w, r.h)
+        s = ui.px(40)
+        self.btn_menu.rect = pygame.Rect(ui.px(12), ui.px(12), s, s)
+        self.btn_menu.label = ""          # drawn as a pause icon
+        self.btn_menu.hint = ""
+        self.btn_help.rect = pygame.Rect(ui.px(12) + s + ui.px(8), ui.px(12), s, s)
+        self.btn_help.label = "?"
+        self.btn_help.hint = ""
+        self.btn_help.size = "h2"
+        self.btn_help.style = "normal"
+        w = min(ui.px(290), r.w // 3)
+        self.card = pygame.Rect(r.right - w - ui.px(12), ui.px(12), w, ui.px(250))
+        x = self.card.x + ui.px(14)
+        self.mass_slider.rect = pygame.Rect(x, self.card.y + ui.px(126), w - ui.px(28), ui.px(10))
+
+        # Help window
+        help_w = min(ui.px(620), r.w - ui.px(40))
+        help_h = min(ui.px(440), r.h - ui.px(40))
+
+        self.help_panel = pygame.Rect(0, 0, help_w, help_h)
+        self.help_panel.center = r.center
+
+        button_w = min(ui.px(240), help_w - ui.px(40))
+        button_h = ui.px(46)
+
+        self.btn_help_close.rect = pygame.Rect(
+            0, 0, button_w, button_h
+        )
+
+        self.btn_help_close.rect.centerx = self.help_panel.centerx
+        self.btn_help_close.rect.bottom = self.help_panel.bottom - ui.px(24)
+
+
+        self._layout_overlay()
+
+    def _old_layout(self):
+        """The previous panel layout (not used in simple mode)."""
         ui = self.app.ui
         r = self.app.screen.get_rect()
         self.top_h = ui.px(50)
@@ -510,8 +569,45 @@ class PlayScene(Scene):
         if eph.alive[T]:
             pts.append(eph.positions(tt)[:, T])
         self.cam.frame(np.vstack(pts), margin=0.08)
+        # Launch kick: punch-in, shake, flash, a shockwave and sparks off the site.
+        ui = self.app.ui
+        power = self._power(pred.params.speed)
+        site = self.site_pos(t0).copy()
         self.app.sounds.play("launch")
-        self.cam.shake = self.app.ui.px(3)
+        self.cam.shake = ui.px(4 + 10 * power)
+        self.cam.scale *= 1.0 + 0.12 * power
+        self.flash = max(self.flash, 0.08 + 0.18 * power)
+        self.fx.append(Shockwave(lambda p=site: p, (170, 220, 255), ui.px(60 + 90 * power), 0.55))
+        self.effects.append((Explosion(ui, (120, 190, 255), "small", seed=self.shots_fired),
+                             lambda p=site: p))
+        self.assists = self._find_assists(pred, t0, t_end)
+
+    def _find_assists(self, pred: Prediction, t0: float, t_end: float) -> List[Tuple[float, int]]:
+        """Close passes that really bend the shot (the hyperbolic deflection
+        angle of the flyby is over 12 degrees): (time, body), in order."""
+        ts, rs, vs = pred.path()
+        sel = (ts > t0 + 2 * DAY) & (ts <= t_end)
+        if sel.sum() < 3:
+            return []
+        ts_, rs_, vs_ = ts[sel], rs[sel], vs[sel]
+        P = self.eph.positions(ts_)
+        out = []
+        for b in range(1, N_BODIES):
+            if not self.eph.alive[b] or b == self.T:
+                continue
+            d = np.hypot(*(rs_ - P[:, b]).T)
+            i = int(np.argmin(d))
+            if i == 0 or i == len(d) - 1:
+                continue                                  # not a real pass
+            if pred.hit_body == b and abs(ts_[i] - pred.t_hit) < DAY:
+                continue                                  # it hit it, no assist
+            _, V = self.eph.state(float(ts_[i]))
+            v = float(np.hypot(*(vs_[i] - V[b])))
+            mu = G * self.eph.mass[b]
+            delta = 2 * math.asin(1.0 / (1.0 + d[i] * v * v / mu))
+            if math.degrees(delta) > 12:
+                out.append((float(ts_[i]), b))
+        return sorted(out)
 
     def _flight_update(self, dt):
         keys = pygame.key.get_pressed()
@@ -529,6 +625,11 @@ class PlayScene(Scene):
             self._resolve()
             return
         self.world_t = self.flight_t
+        while self.assists and self.assists[0][0] <= self.flight_t:
+            _, b = self.assists.pop(0)
+            anchor = (lambda bb=b: self.eph.positions(self.world_t)[bb])
+            self.fx.append(FloatText("GRAVITY ASSIST!", anchor, (120, 220, 255), "h1", 1.8))
+            self.fx.append(Shockwave(anchor, (120, 220, 255), self.app.ui.px(70), 0.6, 3))
         if self.play_seg == len(self.segments) - 1 and len(self.segments) > 1 and self.flight_focus >= 0:
             # The encounter: zoom in on the target and the shot.
             pred = self.flight_pred
@@ -567,7 +668,10 @@ class PlayScene(Scene):
         pred, eph, T = self.flight_pred, self.eph, self.T
         self.state = "outcome"
         self.outcome_age = 0.0
+        self.assists = []
         hit = pred.kind in ("hit", "other")
+        if hit and pred.hit_body not in (SUN, EARTH):
+            self.hitstop = 0.2                       # freeze on contact (longer if it shatters)
         t_out = pred.t_hit if hit else pred.t_play_end
         self.world_t = t_out
         P, V = eph.state(t_out)
@@ -696,6 +800,21 @@ class PlayScene(Scene):
             sub = f"{BODIES[T].name} integrity {self._pct(eph.hp[T])}"
         elif summary and len(summary[0][0]) < 70:
             sub = summary[0][0]
+        near = False
+        if title == "MISSED" and eph.alive[T] and math.isfinite(pred.t_closest):
+            # How close was it?  Hype the near misses.
+            H = hitbox_radius(eph.radius[T], T)
+            ratio = pred.closest / H
+            sub = f"Missed {BODIES[T].name} by {fmt_dist(pred.closest)}"
+            if ratio < 1.4:
+                title, title_color, near = "SO CLOSE!", GOLD, True
+            elif ratio < 2.5:
+                title, title_color, near = "CLOSE!", (255, 190, 90), True
+            elif ratio > 150:
+                title = "WAY OFF"
+            if near:
+                where = pred.closest_pos.copy()
+                self.fx.append(FloatText(f"{ratio:.1f} hitboxes away", lambda p=where: p, title_color, "h2", 2.6))
         self.banner = Banner(title, sub, title_color)
         if not (hit and b not in (SUN, EARTH)):
             self.app.sounds.play("fail")
@@ -771,6 +890,11 @@ class PlayScene(Scene):
         self.flash = 1.0
         self.cam.shake = self.app.ui.px(16)
         self.app.sounds.play("boom")
+        self.hitstop = 0.35
+        self.slowmo = 1.8
+        p = np.asarray(pos, dtype=float).copy()
+        self.fx.append(Shockwave(lambda q=p: deb.r.mean(axis=0), (255, 240, 210), self.app.ui.px(520), 1.6, 8))
+        self.fx.append(FloatText("SHATTERED!", lambda: deb.r.mean(axis=0), GOLD, "big", 2.6, 100))
         eph.destroy(b)
 
     def _win(self, pred, kind):
@@ -832,7 +956,7 @@ class PlayScene(Scene):
                 self.t_min = self.world_t
                 self.t_launch = self.world_t
                 self._back_to_aim()
-                self._toast("Hit! The game carries on from here - this is your new launch moment.", 5)
+                self._toast("Hit! Keep going from here.", 3)
             else:
                 # A miss: the solar system goes back to how it was at launch
                 # (anything destroyed stays), shown as a quick rewind - so what
@@ -878,6 +1002,18 @@ class PlayScene(Scene):
             self._back_to_aim()
 
     # ----------------------------------------------------------- overlays
+    def open_help(self):
+        self.help_open = True
+
+    # Cancel any unfinished aiming action
+        self.sling = None
+        self.sling_pos = None
+
+
+    def close_help(self):
+        self.help_open = False
+
+
 
     def open_pause(self):
         if self.state == "result":
@@ -945,6 +1081,24 @@ class PlayScene(Scene):
 
     def handle(self, ev):
         app = self.app
+
+        if self.help_open:
+
+            if ev.type == pygame.KEYDOWN:
+                if ev.key in (
+                    pygame.K_ESCAPE,
+                    pygame.K_RETURN,
+                    pygame.K_KP_ENTER,
+                    pygame.K_SPACE
+                 ):
+                    self.close_help()
+
+            self.btn_help_close.handle(ev, app)
+            return
+
+
+
+
         if self.overlay_buttons:
             for b in self.overlay_buttons:
                 if b.handle(ev, app):
@@ -976,27 +1130,18 @@ class PlayScene(Scene):
                     self.focus = self.fields[(i + 1) % len(self.fields)]
                     self.focus.begin()
             return
-        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
-            clicked = next((f for f in self.fields if f.rect.collidepoint(ev.pos)), None) \
-                if self.state == "aim" else None
-            if self.focus is not None and clicked is not self.focus:
-                self._commit_focus()
-            if clicked is not None:
-                if clicked is not self.focus:
-                    self.focus = clicked
-                    clicked.begin()
-                    app.sounds.play("click")
-                return
-        for w in (self.btn_menu, self.btn_help):
-            if w.handle(ev, app):
-                return
+        if self.btn_menu.handle(ev, app) or self.btn_help.handle(ev, app):
+            return
         if ev.type == pygame.KEYDOWN:
             self._key(ev)
             return
-        if self.state == "aim":
-            for w in self.widgets:
-                if w.handle(ev, app):
-                    return
+        if self.state == "aim" and self.sling is None and self.mass_slider.handle(ev, app):
+            return
+        # Clicks on the card don't aim or pan; the wheel over it doesn't zoom.
+        pos = getattr(ev, "pos", None) if ev.type != pygame.MOUSEWHEEL else pygame.mouse.get_pos()
+        if (ev.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEWHEEL) and pos is not None
+                and self.card.collidepoint(pos)):
+            return
         self._map_mouse(ev)
 
     def _key(self, ev):
@@ -1004,8 +1149,10 @@ class PlayScene(Scene):
         mods = pygame.key.get_mods()
         if k == pygame.K_ESCAPE:
             self.open_pause()
+
         elif k in (pygame.K_h, pygame.K_F1):
-            self.app.show_help()
+            self.open_help()
+
         elif k == pygame.K_1:
             self.view_overview()
         elif k == pygame.K_2:
@@ -1033,8 +1180,49 @@ class PlayScene(Scene):
             elif k == pygame.K_RIGHTBRACKET:
                 self._shift_date((30 if mods & pygame.KMOD_SHIFT else 1) * DAY)
 
+    # Slingshot: press anywhere on the map, pull back, let go.  The shot flies
+    # the opposite way to the pull; a longer pull means a faster shot.
+    SLING_MIN_PX = 14        # shorter pulls cancel
+
+    def _sling_max_px(self) -> float:
+        return self.app.ui.px(230)
+
+    def _sling_aim(self, pos):
+        """Set direction and speed from the current pull."""
+        sx, sy = self.sling
+        dx, dy = pos[0] - sx, pos[1] - sy
+        d = math.hypot(dx, dy)
+        if d < self.SLING_MIN_PX:
+            return
+        self._set_world_angle(math.atan2(dy, -dx))       # screen y points down
+        f = min(d / self._sling_max_px(), 1.0)
+        # Half a pull = the level's usual speed; a full pull is 4x that.
+        self._set_speed(self.level.speed * 4.0 ** (2 * f - 1))
+
+    def _power(self, speed: float) -> float:
+        """0..1: how hard this speed is on the slingshot scale."""
+        return min(1.0, max(0.0, (math.log(speed / self.level.speed) / math.log(4.0) + 1) / 2))
+
     def _map_mouse(self, ev):
         cam = self.cam
+        sling = getattr(self, "sling", None)
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.state == "aim" \
+                and not self.fire_pending:
+            self.sling = ev.pos
+            self.sling_pos = ev.pos
+            return
+        if sling is not None:
+            if ev.type == pygame.MOUSEMOTION:
+                self.sling_pos = ev.pos
+                self._sling_aim(ev.pos)
+            elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+                dx, dy = ev.pos[0] - sling[0], ev.pos[1] - sling[1]
+                if math.hypot(dx, dy) >= self.SLING_MIN_PX and self.state == "aim":
+                    self._sling_aim(ev.pos)
+                    self.fire()
+                self.sling = None
+                self.sling_pos = None
+            return
         if ev.type == pygame.MOUSEWHEEL:
             mx, my = pygame.mouse.get_pos()
             if cam.rect.collidepoint((mx, my)):
@@ -1062,6 +1250,18 @@ class PlayScene(Scene):
     # ----------------------------------------------------------- update
 
     def update(self, dt):
+        if self.help_open:
+            return
+        if self.hitstop > 0:                    # freeze-frame: nothing moves
+            self.hitstop -= dt
+            return
+        real_dt = dt
+        if self.slowmo > 0:
+            self.slowmo -= dt
+            dt *= 0.3
+        for f in self.fx:
+            f.update(dt)
+        self.fx = [f for f in self.fx if not f.done]
         if self.tutorial is not None:
             self.tutorial.update()
         if self.state != "knockout":
@@ -1074,7 +1274,7 @@ class PlayScene(Scene):
         for ex, _ in self.effects:
             ex.update(dt)
         self.effects = [(e, a) for e, a in self.effects if not e.done]
-        self.flash = max(0.0, self.flash - dt * 2.2)
+        self.flash = max(0.0, self.flash - real_dt * 2.2)     # the flash fades in real time
         if self.banner is not None:
             self.banner.age += dt
             if self.banner.done:
@@ -1143,6 +1343,7 @@ class PlayScene(Scene):
                                   offsets=self.flight_offsets())
         clip = surf.get_clip()
         surf.set_clip(self.cam.rect)
+        self._draw_target_damage(surf, scr)
         self._draw_zones(surf)
         self._draw_debris(surf)
         if self.knock is not None:
@@ -1157,31 +1358,165 @@ class PlayScene(Scene):
 
         for ex, anchor in self.effects:
             ex.draw(surf, self.cam.to_screen(anchor()))
+        for f in self.fx:
+            f.draw(surf, self.cam, ui)
+        if self.state == "aim":
+            self._draw_sling(surf)
         if self.banner is not None:
             self.banner.draw(surf, ui, (self.cam.rect.centerx, self.cam.rect.y + ui.px(90)))
-        self._draw_map_hud(surf)
         surf.set_clip(clip)
         if self.flash > 0.02:
             ui.veil(surf, (255, 240, 220, 200 * self.flash ** 2))
-        self._draw_topbar(surf)
-
-        if self.state == "aim":
-            self._draw_panel(surf)
-        else:
-            self._draw_flight_panel(surf)
-        if self.tutorial is not None and self.state == "aim": #ВОТ ЗДЕСЬ ВСТАВИЛА
-            self.tutorial.draw(surf)
-        if self.state == "result" and self.result is not None:
-            self._draw_result(surf)
-
-        if self.paused:
-            self._draw_pause(surf)
+        self._draw_simple_hud(surf)
+        if self.state != "result":
+            self._draw_card(surf)
         text, until = self.toast
         if text and time.monotonic() < until:
             img = ui.text(text, "body", TEXT)
-            r = img.get_rect(midbottom=(self.cam.rect.centerx, self.cam.rect.bottom - ui.px(48)))
+            r = img.get_rect(midbottom=(self.cam.rect.centerx, self.cam.rect.bottom - ui.px(40)))
             ui.panel(surf, r.inflate(ui.px(24), ui.px(12)), (20, 24, 44), 235)
             surf.blit(img, r)
+        if self.state == "result" and self.result is not None:
+            self._draw_result(surf)
+        if self.paused:
+            self._draw_pause(surf)
+
+        if self.help_open:
+            self._draw_help_overlay(surf)
+
+    def _draw_simple_hud(self, surf):
+        """Pause and help icons top-left."""
+        ui = self.app.ui
+        b = self.btn_menu
+        b.draw(surf, ui)
+        bw, bh = ui.px(5), ui.px(16)
+        for dx in (-ui.px(5), ui.px(5)):
+            pygame.draw.rect(surf, TEXT, pygame.Rect(b.rect.centerx + dx - bw // 2,
+                                                     b.rect.centery - bh // 2, bw, bh), border_radius=ui.px(1))
+        self.btn_help.draw(surf, ui)
+
+    def _draw_card(self, surf):
+        """The compact panel: target + integrity, shots left, your shot's speed
+        and mass, and what happened last time."""
+        ui, eph, T = self.app.ui, self.eph, self.T
+        card = self.card
+        x, right = card.x + ui.px(14), card.right - ui.px(14)
+        # Work out the height first (the last-shot text decides it).
+        if self.state == "aim" and self.history:
+            lines = [(l, c) for text, c in self.history[-1]["lines"][:4]
+                     for l in ui.wrap(text, "small", right - x)[:2]][:5]
+        elif self.state == "aim":
+            lines = [("Drag back anywhere, let go to shoot.", DIM)]
+        elif self.state == "flight":
+            lines = [("Hold Space to speed up, S to skip.", FAINT)]
+        else:
+            lines = []
+        y_text = card.y + ui.px(150)
+        card.h = (y_text - card.y) + len(lines) * ui.px(17) + ui.px(10)
+        ui.panel(surf, card, PANEL, 225)
+        # Target and shots left.
+        b = BODIES[T]
+        y = card.y + ui.px(12)
+        pygame.draw.circle(surf, b.color, (x + ui.px(8), y + ui.px(11)), ui.px(7))
+        ui.blit(surf, b.name, (x + ui.px(22), y), "h2", TEXT, True)
+        for k in range(SHOTS_PER_LEVEL):
+            filled = k < self.shots_left
+            c = (right - ui.px(6) - k * ui.px(16), y + ui.px(11))
+            pygame.draw.circle(surf, ACCENT if filled else (50, 58, 90), c, ui.px(5), 0 if filled else 2)
+        y += ui.px(32)
+        hp = eph.hp[T] if eph.alive[T] else 0.0
+        bar = pygame.Rect(x, y + ui.px(4), right - x - ui.px(44), ui.px(8))
+        pygame.draw.rect(surf, (36, 44, 74), bar, border_radius=ui.px(4))
+        fill = bar.copy()
+        fill.w = max(1, int(bar.w * hp))
+        pygame.draw.rect(surf, lerp_color(BAD, GOOD, hp), fill, border_radius=ui.px(4))
+        ui.blit(surf, self._pct(hp), (right, y), "small", TEXT, True, "topright")
+        # Your shot.
+        y += ui.px(26)
+        pygame.draw.line(surf, (40, 48, 80), (x, y), (right, y))
+        y += ui.px(8)
+        if self.state == "aim" or getattr(self, "flight_pred", None) is None:
+            speed, mass = self.speed, self.mass
+        else:
+            speed, mass = self.flight_pred.params.speed, self.flight_pred.params.mass
+        ui.blit(surf, "Speed", (x, y), "small", DIM)
+        ui.blit(surf, fmt_speed(speed, 3), (right, y), "small", TEXT, True, "topright")
+        y += ui.px(22)
+        ui.blit(surf, "Mass", (x, y), "small", DIM)
+        ui.blit(surf, fmt_mass(mass, 3), (right, y), "small", TEXT, True, "topright")
+        if self.state == "aim":
+            self.mass_slider.draw(surf, ui)
+        # Last shot / hint.
+        y = y_text - ui.px(8)
+        pygame.draw.line(surf, (40, 48, 80), (x, y), (right, y))
+        y = y_text
+        for text, col in lines:
+            ui.blit(surf, text, (x, y), "small", col)
+            y += ui.px(17)
+
+    def _draw_sling(self, surf):
+        """The rubber band from the launch site while you pull, or a small
+        pulsing ring on the launch site so you know where shots come from."""
+        ui = self.app.ui
+        e = self.cam.to_screen(self.site_pos())
+        ex, ey = int(e[0]), int(e[1])
+        if self.sling is None or self.sling_pos is None:
+            pulse = 0.5 + 0.5 * math.sin(time.monotonic() * 3)
+            pygame.draw.circle(surf, lerp_color(BG, ACCENT, 0.4 + 0.5 * pulse), (ex, ey),
+                               ui.px(14 + 4 * pulse), ui.px(2))
+            return
+        dx = self.sling_pos[0] - self.sling[0]
+        dy = self.sling_pos[1] - self.sling[1]
+        d = math.hypot(dx, dy)
+        if d < self.SLING_MIN_PX:
+            return
+        mx = self._sling_max_px()
+        if d > mx:
+            dx, dy, d = dx * mx / d, dy * mx / d, mx
+        f = d / mx
+        col = lerp_color(lerp_color(GOOD, GOLD, min(1.0, f * 2)), BAD, max(0.0, f * 2 - 1))
+        # Near full power the stone strains and shakes.
+        jit = ui.px(3) * max(0.0, (f - 0.85) / 0.15)
+        t = time.monotonic()
+        back = (ex + dx + jit * math.sin(t * 61), ey + dy + jit * math.cos(t * 47))
+        thick = ui.px(2 + 4 * f)
+        # Glow under the band that gets hotter as you pull.
+        blit_glow(surf, back, ui.px(18 + 26 * f), tuple(int(c * (0.3 + 0.5 * f)) for c in col))
+        blit_glow(surf, (ex, ey), ui.px(14 + 30 * f), tuple(int(c * 0.5 * f) for c in col))
+        # Two strands to the stone (a slingshot, not a stick).
+        ux, uy = -dx / d, -dy / d
+        px_, py_ = -uy * ui.px(8), ux * ui.px(8)
+        for s in (1, -1):
+            pygame.draw.line(surf, col, (int(ex + s * px_), int(ey + s * py_)), (int(back[0]), int(back[1])), thick)
+        pygame.draw.circle(surf, col, (int(back[0]), int(back[1])), ui.px(9 + 3 * f))
+        pygame.draw.circle(surf, (255, 255, 255), (int(back[0]), int(back[1])), ui.px(5 + 2 * f))
+        # Arrow ahead: longer with power.
+        L = ui.px(30) + d * 0.6
+        tip = (ex + ux * L, ey + uy * L)
+        for i in range(0, 10, 2):                          # dashed
+            a0, a1 = i / 10, (i + 1) / 10
+            pygame.draw.line(surf, col, (int(ex + ux * L * a0), int(ey + uy * L * a0)),
+                             (int(ex + ux * L * a1), int(ey + uy * L * a1)), ui.px(3))
+        k = ui.px(14)
+        pygame.draw.polygon(surf, col, [(tip[0], tip[1]),
+                                        (tip[0] - k * ux + 0.6 * k * -uy, tip[1] - k * uy + 0.6 * k * ux),
+                                        (tip[0] - k * ux - 0.6 * k * -uy, tip[1] - k * uy - 0.6 * k * ux)])
+        # Power meter: a small arc around the launch site.
+        r = ui.px(26)
+        rect = pygame.Rect(ex - r, ey - r, 2 * r, 2 * r)
+        pygame.draw.arc(surf, (50, 58, 90), rect, math.pi / 2, math.pi / 2 + 2 * math.pi * 0.999, ui.px(3))
+        if f > 0.01:
+            pygame.draw.arc(surf, col, rect, math.pi / 2, math.pi / 2 + 2 * math.pi * f, ui.px(4))
+
+    def _draw_target_damage(self, surf, scr):
+        """Cracks and scorch on a wounded target."""
+        eph, T = self.eph, self.T
+        if not eph.alive[T] or eph.hp[T] >= 0.999:
+            return
+        r = body_px(self.app.ui, T, eph.radius[T], self.cam.scale)
+        if 5 <= r <= 700:
+            draw_damage(surf, self.app.ui, scr[T], r, 1.0 - eph.hp[T], seed=T * 13 + 5,
+                        toward=self.dmg_dir.get(T, (0.0, 1.0)))
 
     def _circle(self, surf, center_world, radius_m, color, width=1):
         c = self.cam.to_screen(center_world)
@@ -1300,12 +1635,12 @@ class PlayScene(Scene):
         moment, so they line up: for a miss, a dashed link shows where the
         target was when your shot passed closest."""
         ui, eph = self.app.ui, self.eph
-        for h in self.history:
-            if h["t0"] < self.t_min:
-                continue                      # fired before a hit moved time on
+        shown = [h for h in self.history if h["t0"] >= self.t_min]   # not before a hit moved time on
+        for age, h in enumerate(reversed(shown)):
             pred = h["pred"]
-            self._draw_path(surf, pred, upto=h["t_end"], dim=0.55, color_a=(150, 160, 190),
-                            color_b=(200, 150, 190), width=1)
+            latest = age == 0
+            self._draw_path(surf, pred, upto=h["t_end"], dim=0.35 if latest else min(0.85, 0.55 + 0.1 * age),
+                            color_a=(150, 160, 190), color_b=(200, 150, 190), width=2 if latest else 1)
             col = (210, 200, 230)
             p = self.cam.to_screen(pred.position(h["t_end"]))
             if pred.kind != "hit" and math.isfinite(pred.t_closest) and eph.alive[self.T]:
@@ -1335,11 +1670,21 @@ class PlayScene(Scene):
                              lerp_color(BG, col, 0.5), arrows=False, labels=False, solid=True)
             self._draw_track(surf, self.T, tt, self.flight_t1, self.flight_t0, step, col)
         self._draw_path(surf, pred, upto=tt, shift_body=self.pull_dom)
+        if self.state == "flight":
+            self._draw_hot_cold(surf, pred, tt)
         if self.state == "flight" or pred.kind not in ("hit", "other"):
-            p = self.cam.to_screen(pred.position(tt) + self.shot_shift(tt))
-            x, y = int(p[0]), int(p[1])
-            pygame.draw.circle(surf, (255, 255, 255), (x, y), ui.px(5))
-            pygame.draw.circle(surf, TRAJ_B, (x, y), ui.px(10), 2)
+            # The shot: a comet whose tail is its last stretch of flight and
+            # whose colour heats up with speed.
+            span = 0.03 * max(self.flight_t1 - self.flight_t0, 1.0)
+            back = np.maximum(tt - np.linspace(0.0, span, 16), pred.params.t0)
+            world = np.array([pred.position(float(u)) + self.shot_shift(float(u)) for u in back])
+            pts = self.cam.to_screen(world)
+            ts_, _, vs_ = pred.path()
+            i = min(len(ts_) - 1, max(0, int(np.searchsorted(ts_, tt))))
+            v = float(np.hypot(*vs_[i]))
+            heat = min(1.0, max(0.0, math.log(max(v, 1.0) / 15e3) / math.log(6.0)))
+            draw_comet(surf, ui, pts, heat)
+            x, y = int(pts[0][0]), int(pts[0][1])
             if self.state == "flight":
                 ui.blit(surf, "YOUR SHOT", (x + ui.px(12), y - ui.px(8)), "tiny", (255, 255, 255), True)
         if self.state == "outcome" and pred.kind != "hit" and math.isfinite(pred.t_closest) and eph.alive[self.T]:
@@ -1356,6 +1701,34 @@ class PlayScene(Scene):
             pygame.draw.circle(surf, col, (int(g[0]), int(g[1])), gr, 2)
             ui.blit(surf, f"{BODIES[self.T].name} was here", (g[0] + gr + ui.px(5), g[1] - ui.px(7)), "small",
                     col, True)
+
+    def _draw_hot_cold(self, surf, pred: Prediction, tt: float):
+        """The target's ring warms from icy blue to red-hot as the shot closes in."""
+        eph, T, ui = self.eph, self.T, self.app.ui
+        if not eph.alive[T]:
+            return
+        P = eph.positions(tt)
+        off = self.flight_offsets()
+        if off is not None:
+            P = P + off
+        H = hitbox_radius(eph.radius[T], T)
+        d = float(np.hypot(*(pred.position(tt) + self.shot_shift(tt) - P[T])))
+        c = min(1.0, max(0.0, 1.0 - math.log10(max(d / H, 1.0)) / math.log10(40.0)))
+        if c <= 0.02:
+            return
+        col = lerp_color((90, 160, 255), (255, 70, 30), c)
+        g = self.cam.to_screen(P[T])
+        r = max(ui.px(18), H * self.cam.scale)
+        if r > 4000:
+            return
+        pulse = 0.5 + 0.5 * math.sin(time.monotonic() * (4 + 10 * c))
+        for k in range(3):
+            rr = int(r + ui.px(4 + 6 * k) * (1 + pulse * c))
+            pygame.draw.circle(surf, lerp_color(BG, col, c * (1 - k / 3)), (int(g[0]), int(g[1])), rr,
+                               max(1, ui.px(2 + 3 * c) - k))
+        if c > 0.5:
+            blit_glow(surf, g, min(ui.px(30) + int(r * 0.6), ui.px(260)),
+                      tuple(int(x * (c - 0.5)) for x in col))
 
     def _draw_topbar(self, surf):
         ui = self.app.ui
@@ -1617,6 +1990,92 @@ class PlayScene(Scene):
         for b in self.overlay_buttons:
             b.draw(surf, ui)
 
+    def _draw_help_overlay(self, surf):
+        ui = self.app.ui
+
+    # Darken the game screen
+        ui.veil(surf, (4, 6, 14, 205))
+
+        box = self.help_panel
+
+    # Main window
+        ui.panel(surf, box, PANEL, 245, GOLD)
+
+        x = box.x + ui.px(30)
+        y = box.y + ui.px(24)
+        text_width = box.w - ui.px(60)
+
+    # Title
+        ui.blit(
+            surf,
+            "HOW TO PLAY",
+            (box.centerx, y),
+            "h1",
+            TEXT,
+            True,
+            "midtop"
+        )
+
+        y += ui.px(55)
+
+        sections = [
+            (
+                "1. AIM AND SPEED",
+                "Click and hold anywhere on the map. Drag backwards "
+                "to choose your launch direction. A longer pull "
+                "means a faster shot."
+            ),
+            (
+                "2. UNDERSTAND THE INDICATORS",
+                "The arrow shows your launch direction. "
+                "The circular ring shows your power. "
+                "A fuller ring means a stronger, faster shot."
+            ),
+            (
+                "3. ADJUST MASS",
+                "Use the Mass slider in the planet information "
+                "panel. Heavier shots carry more energy."
+            ),
+            (
+                "4. LAUNCH!",
+                "Release the mouse button to fire. "
+                "Watch the predicted trajectory and learn "
+                "from every attempt."
+            ),
+        ]
+
+        for heading, description in sections:
+
+            ui.blit(
+                surf,
+                heading,
+                (x, y),
+                "h2",
+                GOLD
+            )
+
+            y += ui.px(24)
+
+            for line in ui.wrap(
+                description,
+                "body",
+                text_width
+            ):
+                ui.blit(
+                    surf,
+                    line,
+                    (x, y),
+                    "body",
+                    TEXT
+                )
+
+                y += ui.px(20)
+
+            y += ui.px(10)
+
+    # Close button
+        self.btn_help_close.draw(surf, ui)
+
     def _draw_pause(self, surf):
         ui = self.app.ui
         r = surf.get_rect()
@@ -1660,7 +2119,14 @@ class PlayScene(Scene):
         """A planet that survives a hit: impact burst, and a cloud of chunks
         blasted off it (more damage, more chunks) that drift away for real."""
         ex = Explosion(self.app.ui, BODIES[b].color, "medium", seed=self.shots_fired + 7 * b)
-        self.effects.append((ex, lambda bb=b: self.eph.positions(self.world_t)[bb]))
+        anchor = (lambda bb=b: self.eph.positions(self.world_t)[bb])
+        self.effects.append((ex, anchor))
+        ui = self.app.ui
+        self.fx.append(Shockwave(anchor, (255, 220, 170), ui.px(160 if big else 110), 0.7, 5))
+        if damage > 0:
+            self.fx.append(FloatText(f"-{self._pct(damage)}", anchor, BAD, "big", 2.0, 80))
+        if toward is not None and float(np.hypot(*toward)) > 0:
+            self.dmg_dir[b] = (float(toward[0]), -float(toward[1]))     # world y up -> screen y down
         if pos is not None and damage > 0:
             self.debris.append(Debris.ejecta(self.eph, b, self.world_t, pos, vel,
                                              toward if toward is not None else np.zeros(2), damage,
@@ -1858,8 +2324,7 @@ class PlayScene(Scene):
                     pw = np.array([c * d[0] - s * d[1], s * d[0] + c * d[1]]) + o1
                 p = self.cam.to_screen(pw)
                 pygame.draw.circle(surf, (235, 240, 255), (int(p[0]), int(p[1])), ui.px(4))
-                ui.blit(surf, self._tick_label(tt - ts[0]), (p[0] + ui.px(7), p[1] - ui.px(16)), "tiny",
-                        (235, 240, 255))
+                pass  # time-tick label off (less clutter)
 
     @staticmethod
     def _tick_step(span: float) -> float:
@@ -1918,4 +2383,4 @@ class PlayScene(Scene):
                     continue
                 pygame.draw.circle(surf, color, (int(p[0]), int(p[1])), ui.px(4))
                 pygame.draw.circle(surf, BG, (int(p[0]), int(p[1])), ui.px(2))
-                ui.blit(surf, self._tick_label(tt - t0), (p[0] + ui.px(7), p[1] + ui.px(3)), "tiny", color)
+                pass  # time-tick label off (less clutter)
