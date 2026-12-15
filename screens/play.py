@@ -146,7 +146,10 @@ class PlayScene(Scene):
         self.result = None
         self.result_rate = 1.5 * DAY
         self.paused = False
-        self.help_open= (level_index==0)
+        self.help_open = (
+            level_index == 0
+            and not app.save.moon_tutorial_completed
+        )
         self.toast = ("", 0.0)
         self.world_t = self.t_launch
         self.overlay_buttons: List[Button] = []
@@ -902,6 +905,8 @@ class PlayScene(Scene):
         score = level_score(self.U0, self.energy_spent)
         lv = self.level
         new_best = self.app.save.record(lv, score)
+        if self.level_index == 0:
+            self.app.save.complete_moon_tutorial()
         name = BODIES[self.T].name.upper()
         hit = pred.kind == "hit"
         self.result = {"win": True, "score": score, "stars": stars_for(lv, score), "new_best": new_best,
