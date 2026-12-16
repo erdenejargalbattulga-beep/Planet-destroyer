@@ -1408,8 +1408,17 @@ class Planner:
 # =============================================================================
 
 class Debris:
-    """Fragments of a shattered body, moving under the Sun's (and their old
-    parent's) gravity.  Leapfrog, reversible, so time can run either way."""
+    """Fragments of a shattered body, moving under the gravity of the Sun and
+    every planet and moon still intact.  A chunk that runs into a body is
+    absorbed (it stops and is no longer drawn; `impacts` lists the crashes
+    for the screen to show).  Leapfrog, so time can run either way: going
+    back past a crash brings the chunk back.
+
+    Left out on purpose: the chunks' pull on each other (every pair, far too
+    slow and invisible at this scale), and the source planet's own gravity
+    (ejecta are given the speed they keep once clear of it).  Encounters
+    closer than one time step can resolve are softened, so a chunk grazing
+    Jupiter is bent the right way instead of getting a huge spurious kick."""
 
     def __init__(self, eph: Ephemeris, body: int, t: float, pos, vel, v_spread: float,
                  n: int = 220, seed: int = 7):
@@ -1427,6 +1436,26 @@ class Debris:
         self.size = rng.uniform(0.6, 1.8, n)
         self.born = time.monotonic()          # wall-clock birth, for the white-hot glow
         self.centre_v = np.asarray(vel, dtype=float).copy()
+        self._setup(body)
+
+    _serial = 0
+
+    def _setup(self, body: int) -> None:
+        Debris._serial += 1
+        self.uid = Debris._serial                     # identifies the cloud in the step cache
+        self.source = body
+        self.dead_at = np.full(len(self.r), np.inf)   # when each chunk crashed (inf: still flying)
+        self.impacts: List[Tuple[int, int, np.ndarray]] = []   # (body, chunks, where): new crashes
+
+    @property
+    def live(self) -> np.ndarray:
+        """Mask of the chunks still flying."""
+        return np.isinf(self.dead_at)
+
+    def centre(self) -> np.ndarray:
+        """Centre of the chunks still flying (of all of them, if none are)."""
+        live = self.live
+        return (self.r[live] if live.any() else self.r).mean(axis=0)
 
     @classmethod
     def ejecta(cls, eph: Ephemeris, body: int, t: float, pos, vel, toward, damage: float,
@@ -1459,29 +1488,183 @@ class Debris:
         d.size = rng.uniform(0.9, 2.4, n)
         d.born = time.monotonic()
         d.centre_v = np.asarray(vel, dtype=float).copy()
+        d._setup(body)
         return d
 
-    def _acc(self, t):
-        a = -G * BODIES[SUN].mass * self.r / (np.hypot(*self.r.T) ** 3)[:, None]
-        if self.parent > 0 and self.eph.alive[self.parent]:
-            p = self.eph.table().positions(t)[self.parent]
-            d = p - self.r
-            a += G * self.eph.mass[self.parent] * d / (np.hypot(*d.T) ** 3)[:, None]
-        return a
+    FRAME_STEPS = 8                       # most steps one call (one frame) may take
+    STEP_MIN, STEP_MAX = 0.01 * DAY, 2.0 * DAY
+    STEP_FRACTION = 0.03                  # a step is at most 3% of the strongest pull's time scale
+    BLOCK = 8                             # steps between re-choosing the step size
+    CACHE_AGE = 30                        # calls before the step size and softening are re-chosen
+    _cache: Dict = {}
 
     def advance_to(self, t: float) -> None:
-        span = t - self.t
-        if span == 0:
+        Debris.advance_all([self], t)
+
+    @staticmethod
+    def advance_all(clouds: List["Debris"], t: float) -> None:
+        """Move every cloud toward time t, all chunks integrated together (one
+        set of array operations per step however many clouds there are).
+
+        One call takes at most FRAME_STEPS steps, so a frame never stalls.  If
+        that is not enough to reach t (a jump of years, e.g. dragging the
+        launch date), steps grow as coarse as orbits around the Sun allow
+        (planets' pulls are softened); if even that falls short, the clouds stop part-way and catch
+        up over the next frames - a brief fast-forward instead of a freeze."""
+        clouds = [c for c in clouds if c.t != t]
+        if not clouds:
             return
-        base = 0.05 * DAY if self.parent > 0 else 0.25 * DAY
-        n = int(min(3000, max(1, math.ceil(abs(span) / base))))
-        h = span / n
-        for _ in range(n):
-            self.v += 0.5 * h * self._acc(self.t)
-            self.r += h * self.v
-            self.t += h
-            self.v += 0.5 * h * self._acc(self.t)
-        self.t = t
+        groups: Dict[float, List[Debris]] = {}
+        for c in clouds:
+            groups.setdefault(c.t, []).append(c)
+        for group in groups.values():
+            Debris._advance_group(group, t)
+
+    @staticmethod
+    def _advance_group(clouds: List["Debris"], t: float) -> None:
+        eph = clouds[0].eph
+        tab = eph.table()
+        alive = np.flatnonzero(eph.alive)
+        mu_all = G * eph.mass[alive]
+        # Each cloud ignores its own source's pull (built into the chunks' speed).
+        mu_cloud = np.repeat(mu_all[None, :], len(clouds), axis=0)
+        for i, c in enumerate(clouds):
+            mu_cloud[i, alive == c.source] = 0.0
+        R = eph.radius[alive]
+        now = clouds[0].t
+        forward = t > now
+        # Going back in time: chunks that crashed after t fly again, each one
+        # from its crash, once the clock passes its crash time.
+        waiting: List[Tuple[float, int, int]] = []
+        if not forward:
+            for i, c in enumerate(clouds):
+                for j in np.flatnonzero(np.isfinite(c.dead_at) & (c.dead_at > t)):
+                    waiting.append((float(c.dead_at[j]), i, int(j)))
+            waiting.sort()                                   # latest crash last
+        budget = Debris.FRAME_STEPS
+        while now != t and budget > 0:
+            while waiting and waiting[-1][0] >= now:
+                _, i, j = waiting.pop()
+                clouds[i].dead_at[j] = np.inf
+            t_block = t if not waiting else max(t, waiting[-1][0])
+            idxs = [np.flatnonzero(c.live) for c in clouds]
+            owner = np.concatenate([np.full(len(ix), i) for i, ix in enumerate(idxs)])
+            if owner.size == 0:
+                now = t_block                                # nothing moves until the next revival
+                continue
+            idx = np.concatenate(idxs)
+            r = np.vstack([c.r[ix] for c, ix in zip(clouds, idxs)])
+            v = np.vstack([c.v[ix] for c, ix in zip(clouds, idxs)])
+            mu = mu_cloud[owner]
+            P0 = tab.positions(now)[alive]
+            span = t_block - now
+            # Frame after frame the same chunks are stepped from where the last
+            # call left them: reuse its step size, softening and end-of-step
+            # gravity (refreshed every CACHE_AGE calls, or when anything changes).
+            key = (tuple(c.uid for c in clouds), eph.version, now, idx.size, forward)
+            cache = Debris._cache if Debris._cache.get("key") == key else {}
+            if (cache and cache["age"] < Debris.CACHE_AGE
+                    and cache["since"] + abs(span) <= 0.1 * cache["tdyn"]):
+                step, coarse = cache["step"], cache["coarse"]
+                tdyn, since = cache["tdyn"], cache["since"] + abs(span)
+            else:
+                cache = {}
+                # Step: a small fraction of the shortest dynamical time
+                # sqrt(d^3 / GM) of any chunk and body: long steps in open space.
+                d2 = np.einsum("nbk,nbk->nb", *(2 * [r[:, None, :] - P0[None, :, :]]))
+                tdyn2 = float(np.min(d2 * np.sqrt(d2) / np.maximum(mu, 1e-30)))
+                tdyn, since = math.sqrt(tdyn2), 0.0
+                step = min(max(Debris.STEP_FRACTION * tdyn, Debris.STEP_MIN), Debris.STEP_MAX)
+                # Coarse steps (catching up after a big jump) only need to keep the
+                # orbits around the Sun stable: planets' pulls are softened.
+                sun = int(np.flatnonzero(alive == SUN)[0])
+                tsun = math.sqrt(float(np.min(d2[:, sun] * np.sqrt(d2[:, sun]))) / (G * eph.mass[SUN]))
+                coarse = max(step, min(0.3 * tsun, 60 * DAY))
+            # Accurate steps if the budget covers the span; else coarser ones;
+            # else as far as the budget goes (catch up next frame).
+            h_abs = min(max(abs(span) / budget, step), coarse)
+            n_need = max(1, math.ceil(abs(span) / h_abs - 1e-9))
+            h = span / n_need if n_need <= budget else math.copysign(h_abs, span)
+            k = min(n_need, Debris.BLOCK, budget)
+            budget -= k
+            if cache and 0.8 < abs(h) / cache["h"] < 1.25:
+                soft2, reach2, a, dist2 = cache["soft2"], cache["reach2"], cache["a"], cache["dist2"]
+                age = cache["age"] + 1
+            else:
+                # Softening: about how far a chunk moves relative to each body
+                # in one step, never less than the body's radius.
+                V0 = tab.state(now)[1][alive]
+                vrel = np.sqrt(np.einsum("nbk,nbk->nb", *(2 * [v[:, None, :] - V0[None, :, :]])))
+                soft2 = np.maximum(R[None, :], 2.0 * vrel * abs(h)) ** 2
+                reach2 = (R + 2.0 * abs(h) * (float(vrel.max()) + 1.0)) ** 2     # crash check range
+                d = P0[None, :, :] - r[:, None, :]
+                dist2 = np.einsum("nbk,nbk->nb", d, d)
+                a = np.einsum("nbk,nb->nk", d, Debris._inv32(dist2 + soft2) * mu)
+                age = cache.get("age", 0) + 1 if cache else 1
+            tt = now
+            for _ in range(k):
+                v = v + 0.5 * h * a
+                r_new = r + h * v
+                P1 = tab.positions(tt + h)[alive]
+                if forward:
+                    near = np.flatnonzero(dist2.min(axis=0) < reach2)
+                    if near.size:
+                        keep = Debris._crashes(clouds, owner, idx, r, r_new, v, P0[near], P1[near],
+                                               R[near], alive[near], tt, h)
+                        if keep is not None:
+                            owner, idx, r_new, v = owner[keep], idx[keep], r_new[keep], v[keep]
+                            mu, soft2 = mu[keep], soft2[keep]
+                r, tt, P0 = r_new, tt + h, P1
+                if idx.size == 0:
+                    break
+                d = P1[None, :, :] - r[:, None, :]
+                dist2 = np.einsum("nbk,nbk->nb", d, d)
+                a = np.einsum("nbk,nb->nk", d, Debris._inv32(dist2 + soft2) * mu)
+                v = v + 0.5 * h * a
+            for i, c in enumerate(clouds):
+                sel = owner == i
+                c.r[idx[sel]], c.v[idx[sel]] = r[sel], v[sel]
+            now = t_block if k == n_need else tt
+            if idx.size:
+                Debris._cache = {"key": (key[0], eph.version, now, idx.size, forward), "age": age,
+                                 "step": step, "coarse": coarse, "tdyn": tdyn, "since": since, "h": abs(h), "soft2": soft2, "reach2": reach2,
+                                 "a": a, "dist2": dist2}
+        for c in clouds:
+            c.t = now
+
+    @staticmethod
+    def _inv32(x):
+        """x^-1.5, without the (much slower) fractional power."""
+        return 1.0 / (x * np.sqrt(x))
+
+    @staticmethod
+    def _crashes(clouds, owner, idx, r, r_new, v, P0, P1, R, bodies, tt, h):
+        """Chunks that touch a body during this step (closest approach, both
+        moving in straight lines): stop them where they hit and log the crash.
+        Returns the mask of chunks still flying, or None if none crashed."""
+        d0 = r[:, None, :] - P0[None, :, :]
+        dd = (r_new[:, None, :] - P1[None, :, :]) - d0
+        s_ = np.clip(-np.einsum("nbk,nbk->nb", d0, dd)
+                     / np.maximum(np.einsum("nbk,nbk->nb", dd, dd), 1e-30), 0.0, 1.0)
+        q = d0 + s_[..., None] * dd
+        hit = np.einsum("nbk,nbk->nb", q, q) < R[None, :] ** 2
+        if not hit.any():
+            return None
+        rows = np.flatnonzero(hit.any(axis=1))
+        col = np.argmax(hit[rows], axis=1)
+        frac = s_[rows, col]
+        where = r[rows] + frac[:, None] * (r_new[rows] - r[rows])
+        for i in np.unique(owner[rows]):
+            c, m = clouds[i], owner[rows] == i
+            gone = idx[rows[m]]
+            c.dead_at[gone] = tt + frac[m] * h
+            c.r[gone], c.v[gone] = where[m], v[rows[m]]
+            which = bodies[col[m]]
+            for b in np.unique(which):
+                c.impacts.append((int(b), int((which == b).sum()), where[m][which == b].mean(axis=0)))
+        keep = np.ones(len(idx), dtype=bool)
+        keep[rows] = False
+        return keep
 
 
 class Runaway:

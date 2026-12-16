@@ -50,6 +50,7 @@ from levels import (
     LEVELS,
     MASS_RANGE,
     MAX_WAIT,
+    MISS_ENERGY_SHARE,
     PREVIEW_FRACTION,
     SHOTS_PER_LEVEL,
     SPEED_RANGE,
@@ -94,7 +95,7 @@ from ui import (
     pick_unit,
 )
 from effects import Banner, Explosion
-from juice import FloatText, Shockwave, blit_glow, draw_comet, draw_damage
+from juice import DebrisLook, FloatText, RockBurst, Shockwave, blit_glow, draw_comet, draw_damage
 from screens.base import Scene
 
 
@@ -501,7 +502,8 @@ class PlayScene(Scene):
         self.placing = False
         self.shots_left -= 1
         self.shots_fired += 1
-        self.energy_spent += 0.5 * pred.params.mass * max(pred.params.speed, SCORE_MIN_SPEED) ** 2
+        self.shot_energy = 0.5 * pred.params.mass * max(pred.params.speed, SCORE_MIN_SPEED) ** 2
+        self.energy_spent += self.shot_energy
         self.flight_pred = pred
         eph, T = self.eph, self.T
         ts, rs, vs = pred.path()
@@ -530,6 +532,7 @@ class PlayScene(Scene):
             if t_app - t0 > 0.05 * (t_end - t0):
                 segs = [(t0, t_app, 4.5), (t_app, t_end, 2.6)]
         self.segments = [(a, b, d) for a, b, d in segs if b - a > 1.0] or [(t0, t_end, 4.0)]
+        self.seg_tables = self._playback_tables(self.segments)
         self.play_seg = 0
         self.play_age = 0.0
         self.flight_t = t0
@@ -548,12 +551,53 @@ class PlayScene(Scene):
         site = self.site_pos(t0).copy()
         self.app.sounds.play("launch")
         self.cam.shake = ui.px(4 + 10 * power)
-        self.cam.scale *= 1.0 + 0.12 * power
+        self.cam.punch(0.12 * power)
         self.flash = max(self.flash, 0.08 + 0.18 * power)
         self.fx.append(Shockwave(lambda p=site: p, (170, 220, 255), ui.px(60 + 90 * power), 0.55))
         self.effects.append((Explosion(ui, (120, 190, 255), "small", seed=self.shots_fired),
                              lambda p=site: p))
         self.assists = self._find_assists(pred, t0, t_end)
+
+    @staticmethod
+    def _playback_tables(segments, launch_ramp: float = 0.45, brake: float = 0.9, n: int = 400):
+        """Smooth playback: (screen seconds, world time) tables, one per segment.
+
+        Each segment still covers exactly its world-time span in its screen
+        duration, but the playback speed changes smoothly: the shot eases off
+        the launch pad, and the cruise brakes into the slower final approach
+        instead of the speed dropping in one frame."""
+        def smooth(x):
+            x = np.clip(x, 0.0, 1.0)
+            return x * x * (3 - 2 * x)
+
+        tables = []
+        for i, (a, b, d) in enumerate(segments):
+            tau = np.linspace(0.0, d, n)
+            span = b - a
+            h = np.ones(n)                           # 1 = cruising at full segment speed
+            edge = np.zeros(n)                       # the speed it eases from / to at the edges
+            if i == 0:                               # ease off the launch pad from standstill
+                r = min(launch_ramp, 0.3 * d)
+                h = np.minimum(h, smooth(tau / r))
+            if i + 1 < len(segments):               # brake to the next segment's speed
+                a2, b2, d2 = segments[i + 1]
+                v_next = (b2 - a2) / d2
+                r = min(brake, 0.4 * d)
+                w = 1 - smooth((d - tau) / r)       # 0 before the brake, 1 at the end
+                h = np.minimum(h, 1 - w)
+                edge = v_next * w
+            # Speed v = V h + edge; solve V so the segment covers its span exactly.
+            def integral(y):
+                return float(np.sum((y[1:] + y[:-1]) * np.diff(tau)) / 2)
+            V = (span - integral(edge)) / max(integral(h), 1e-12)
+            if V <= 0:                               # can't brake that hard: stay linear
+                tables.append((np.array([0.0, d]), np.array([a, b])))
+                continue
+            v = V * h + edge
+            cum = np.concatenate([[0.0], np.cumsum((v[1:] + v[:-1]) * np.diff(tau) / 2)])
+            cum *= span / max(cum[-1], 1e-12)
+            tables.append((tau, a + cum))
+        return tables
 
     def _find_assists(self, pred: Prediction, t0: float, t_end: float) -> List[Tuple[float, int]]:
         """Close passes that really bend the shot (the hyperbolic deflection
@@ -589,7 +633,8 @@ class PlayScene(Scene):
         while self.play_seg < len(self.segments):
             a, b, d = self.segments[self.play_seg]
             if self.play_age < d:
-                self.flight_t = a + (b - a) * (self.play_age / d)
+                taus, tws = self.seg_tables[self.play_seg]
+                self.flight_t = float(np.interp(self.play_age, taus, tws))
                 break
             self.play_age -= d
             self.play_seg += 1
@@ -641,10 +686,11 @@ class PlayScene(Scene):
         pred, eph, T = self.flight_pred, self.eph, self.T
         self.state = "outcome"
         self.outcome_age = 0.0
+        self._follow_prev = None
         self.assists = []
         hit = pred.kind in ("hit", "other")
         if hit and pred.hit_body not in (SUN, EARTH):
-            self.hitstop = 0.2                       # freeze on contact (longer if it shatters)
+            self.hitstop = 0.12                      # freeze on contact (longer if it shatters)
         t_out = pred.t_hit if hit else pred.t_play_end
         self.world_t = t_out
         P, V = eph.state(t_out)
@@ -760,6 +806,9 @@ class PlayScene(Scene):
         self.history.append({"n": self.shots_fired, "pred": pred, "lines": summary, "win": bool(win_kind),
                              "t_end": t_out, "t0": pred.params.t0})
         self.hit_target = events.get(T) == "damaged"
+        if not win_kind and not self.hit_target:
+            # A clean miss only counts a quarter of its energy against the score.
+            self.energy_spent -= (1.0 - MISS_ENERGY_SHARE) * getattr(self, "shot_energy", 0.0)
         self.outcome_win = bool(win_kind)
         self.world_changed = changed
         self.last_launch = pred.params.t0
@@ -858,16 +907,18 @@ class PlayScene(Scene):
         v_spread = math.sqrt(2 * G * mass / R * 0.7 + max(0.0, excess) / mass)
         deb = Debris(eph, b, t, pos, v_cm, v_spread, seed=b + 17 * self.shots_fired)
         self.debris.append(deb)
+        if b == self.T:
+            self.shatter_debris = deb                  # the camera follows the cloud as it spreads
         self.effects.append((Explosion(self.app.ui, BODIES[b].color, True, seed=b),
-                             lambda d=deb: d.r.mean(axis=0)))
+                             lambda d=deb: d.centre()))
         self.flash = 1.0
         self.cam.shake = self.app.ui.px(16)
         self.app.sounds.play("boom")
-        self.hitstop = 0.35
+        self.hitstop = 0.22
         self.slowmo = 1.8
         p = np.asarray(pos, dtype=float).copy()
-        self.fx.append(Shockwave(lambda q=p: deb.r.mean(axis=0), (255, 240, 210), self.app.ui.px(520), 1.6, 8))
-        self.fx.append(FloatText("SHATTERED!", lambda: deb.r.mean(axis=0), GOLD, "big", 2.6, 100))
+        self.fx.append(Shockwave(lambda q=p: deb.centre(), (255, 240, 210), self.app.ui.px(520), 1.6, 8))
+        self.fx.append(FloatText("SHATTERED!", lambda: deb.centre(), GOLD, "big", 2.6, 100))
         eph.destroy(b)
 
     def _win(self, pred, kind):
@@ -908,12 +959,27 @@ class PlayScene(Scene):
     def _outcome_update(self, dt):
         self.outcome_age += dt
         rate = 2 * DAY if self.T != MOON else 0.25 * DAY
-        self.world_t += rate * dt * min(1.0, self.outcome_age / 1.5)
-        if getattr(self, "hit_target", False) and self.eph.alive[self.T]:
+        ramp = min(1.0, self.outcome_age / 1.5)
+        self.world_t += rate * dt * ramp * ramp * (3 - 2 * ramp)
+        deb = getattr(self, "shatter_debris", None)
+        if self.outcome_win and deb is not None and deb.live.any():
+            # Start close on the shards and pull back as the cloud spreads,
+            # so you see the planet fly apart instead of a blob.
+            pts = deb.r[deb.live]
+            c = np.median(pts, axis=0)
+            ext = float(np.percentile(np.hypot(*(pts - c).T), 85))
+            self._follow(c)
+            self.cam.frame([c - ext, c + ext], margin=0.2, min_half=12 * BODIES[self.T].radius)
+        elif getattr(self, "hit_target", False) and self.eph.alive[self.T]:
             # Follow the wounded planet and its spray of chunks as they move on.
             H = hitbox_radius(self.eph.radius[self.T], self.T, True)
-            self.cam.frame([self.eph.positions(self.world_t)[self.T]], min_half=0.5 * H)
+            c = self.eph.positions(self.world_t)[self.T]
+            self._follow(c)
+            self.cam.frame([c], min_half=0.5 * H)
+
         if self.outcome_age > 3.4:
+            if not self.outcome_win:
+                self.debris = []                         # faded out: a clean sky to aim in
             if self.outcome_win:
                 self.state = "result"
                 self._layout_overlay()
@@ -939,6 +1005,17 @@ class PlayScene(Scene):
                 self.rewind = {"from": self.world_t, "to": self.last_launch, "age": 0.0, "dur": 1.4}
                 self.banner = Banner("REWINDING", "Back to your launch moment - damage stays", DIM, 1.6)
                 self.view_overview()
+
+    def _follow(self, point):
+        """Carry the camera along with a moving target, so the easing only has
+        to handle zoom and framing (otherwise a planet doing 24 km/s at
+        2 days a second drags off-screen while the camera chases it)."""
+        point = np.asarray(point, dtype=float)
+        prev = getattr(self, "_follow_prev", None)
+        if prev is not None:
+            self.cam.center = self.cam.center + (point - prev)
+            self.cam.goal_center = self.cam.goal_center + (point - prev)
+        self._follow_prev = point.copy()
 
     def _restore_world(self):
         """Undo the orbit changes of the last shot (its damage, and anything it
@@ -1191,13 +1268,17 @@ class PlayScene(Scene):
     # ----------------------------------------------------------- update
 
     def update(self, dt):
-        if self.hitstop > 0:                    # freeze-frame: nothing moves
+        if self.hitstop > 0:                    # freeze-frame: the world holds, the camera still rattles
             self.hitstop -= dt
+            self.cam.update_shake(dt)
+            self.flash = max(0.0, self.flash - dt * 1.1)
             return
         real_dt = dt
         if self.slowmo > 0:
             self.slowmo -= dt
-            dt *= 0.3
+            # 0.3x, easing back to full speed over the last second (no sudden snap).
+            f = min(1.0, max(0.0, self.slowmo) / 1.0)
+            dt *= 1.0 - 0.7 * f * f * (3 - 2 * f)
         for f in self.fx:
             f.update(dt)
         self.fx = [f for f in self.fx if not f.done]
@@ -1206,10 +1287,14 @@ class PlayScene(Scene):
         if self.state != "knockout":
             encounter = (self.state == "flight" and len(getattr(self, "segments", [])) > 1
                          and self.play_seg == len(self.segments) - 1)
-            self.cam.update(dt, 9.0 if encounter else 4.0 if self.state == "flight" else 6.0)
+            goal_rate = 9.0 if encounter else 4.0 if self.state == "flight" else 6.0
         else:
             # Pull back quickly to show the whole scene, then follow gently.
-            self.cam.update(dt, 7.0 if self.knock["age"] < 1.2 else 3.5)
+            goal_rate = 7.0 if self.knock["age"] < 1.2 else 3.5
+        # Blend the follow speed too, so switching states doesn't jerk the camera.
+        rate = getattr(self, "_cam_rate", goal_rate)
+        self._cam_rate = rate + (goal_rate - rate) * (1 - math.exp(-4.0 * real_dt))
+        self.cam.update(dt, self._cam_rate)
         for ex, _ in self.effects:
             ex.update(dt)
         self.effects = [(e, a) for e, a in self.effects if not e.done]
@@ -1239,8 +1324,14 @@ class PlayScene(Scene):
                     self.knock["trail"] = self.knock["trail"][::2]
             else:
                 self.world_t += 1.5 * DAY * dt if self.T != MOON else 0.2 * DAY * dt
+        Debris.advance_all(self.debris, self.world_t)   # may lag a few frames after a huge jump
         for d in self.debris:
-            d.advance_to(self.world_t)
+            for b, count, where in d.impacts:          # chunks that just crashed into something
+                if len(self.effects) < 40:
+                    ex = Explosion(self.app.ui, BODIES[b].color, "small", seed=count + 13 * b)
+                    off = where - self.eph.positions(self.world_t)[b]      # ride along with the body
+                    self.effects.append((ex, lambda bb=b, o=off: self.eph.positions(self.world_t)[bb] + o))
+            d.impacts.clear()
         for r in self.runaways:
             r.advance_to(self.world_t)
 
@@ -1941,29 +2032,20 @@ class PlayScene(Scene):
         return f"{x:.0f}%" if x >= 1 else f"{x:.2g}%"
 
     def _draw_debris(self, surf):
-        """Chunks: white-hot when fresh, cooling to the planet's colour, each
-        with a short streak showing which way it is flying."""
-        ui = self.app.ui
-        w, h = surf.get_size()
+        """Chunks: tumbling lit rocks, molten when fresh, the big ones
+        trailing dust (see juice.DebrisLook)."""
+        looks = getattr(self, "_debris_looks", {})
+        self._debris_looks = {}
+        fade = 1.0
+        if self.state == "outcome" and not self.outcome_win:
+            fade = min(1.0, max(0.0, 3.4 - self.outcome_age))      # gone by the end of the shot
         now = time.monotonic()
         for d in self.debris:
-            if d.t > self.world_t + 1.0 or d.t_born > self.world_t + 1.0:
+            if d.t_born > self.world_t + 1.0:
                 continue
-            heat = max(0.0, 1.0 - (now - d.born) / 2.5)
-            col = lerp_color(lerp_color(BG, d.color, 0.95), (255, 236, 196), heat)
-            tail = lerp_color(BG, col, 0.55)
-            pts = self.cam.to_screen(d.r)
-            rel = (d.v - d.centre_v) * self.cam.scale * 0.6 * DAY      # streak: 0.6 days of motion
-            rel[:, 1] = -rel[:, 1]
-            L = np.hypot(*rel.T)
-            cap = ui.px(26)
-            rel *= np.minimum(1.0, cap / np.maximum(L, 1e-9))[:, None]
-            grow = 1.0 + 0.8 * heat
-            for (x, y), (dx, dy), s in zip(pts, rel, d.size):
-                if -30 < x < w + 30 and -30 < y < h + 30:
-                    if dx * dx + dy * dy > 4:
-                        pygame.draw.line(surf, tail, (int(x - dx), int(y - dy)), (int(x), int(y)), 1)
-                    pygame.draw.circle(surf, col, (int(x), int(y)), max(1, int(s * grow * ui.scale)))
+            look = looks.get(d.uid) or DebrisLook(len(d.r), d.color, seed=d.uid * 7919 + 13)
+            self._debris_looks[d.uid] = look
+            look.draw(surf, self.app.ui, self.cam, d, now, fade)
 
     def _hit_effect(self, b: int, big: bool, damage: float = 0.0, pos=None, vel=None, toward=None):
         """A planet that survives a hit: impact burst, and a cloud of chunks
@@ -1978,10 +2060,11 @@ class PlayScene(Scene):
         if toward is not None and float(np.hypot(*toward)) > 0:
             self.dmg_dir[b] = (float(toward[0]), -float(toward[1]))     # world y up -> screen y down
         if pos is not None and damage > 0:
-            self.debris.append(Debris.ejecta(self.eph, b, self.world_t, pos, vel,
-                                             toward if toward is not None else np.zeros(2), damage,
-                                             seed=31 * self.shots_fired + b))
-            self.debris = self.debris[-6:]              # keep the frame rate up
+            # A violent burst of rock off the crater side that is gone in ~2.5 s,
+            # so nothing is left floating around while you aim the next shot.
+            tw = toward if toward is not None else np.zeros(2)
+            self.fx.append(RockBurst(self.app.ui, BODIES[b].color, anchor, (float(tw[0]), -float(tw[1])),
+                                     damage, seed=31 * self.shots_fired + b))
             if b == self.T:
                 # Move in on the planet to watch the spray.
                 H = hitbox_radius(self.eph.radius[b], b, True)
@@ -2039,7 +2122,9 @@ class PlayScene(Scene):
         k = self.knock
         k["age"] = min(k["dur"], k["age"] + dt)
         s = k["age"] / k["dur"]
-        self.world_t = k["t0"] + k["span"] * s ** 1.4
+        # Ease in, and end at exactly the result screen's pace (0.3 span/dur),
+        # so the hand-over to the result screen doesn't lurch.
+        self.world_t = k["t0"] + k["span"] * (2.7 * s * s - 1.7 * s ** 3)
         pos, pp = self._knock_positions()
         k["trail"].append(pos - pp)
         if len(k["trail"]) > 900:

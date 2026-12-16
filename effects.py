@@ -64,12 +64,38 @@ class Explosion:
         if not alive.any():
             return
         frac = (self.age / self.life)[alive]
-        cols = self.col[alive] * (1 - frac[:, None]) + np.array(BG) * frac[:, None]
-        pts = self.p[alive]
-        sizes = self.size[alive] * (1.2 - 0.6 * frac)
-        for (x, y), c, s in zip(pts, cols, sizes):
-            pygame.draw.circle(surf, (int(c[0]), int(c[1]), int(c[2])), (int(ax + x), int(ay + y)),
-                               max(1, int(s)))
+        fade = (1 - frac) ** 1.5
+        cols = (self.col[alive] * fade[:, None] + np.array(BG) * (1 - fade[:, None])).astype(int).tolist()
+        head = np.array([ax, ay]) + self.p[alive]
+        # Sparks: a streak along the direction of flight, shrinking as they slow.
+        tail = head - self.v[alive] * 0.03
+        w = np.maximum(1, np.rint(self.size[alive] * (1.1 - 0.7 * frac))).astype(int).tolist()
+        head_i = np.rint(head).astype(int).tolist()
+        tail_i = np.rint(tail).astype(int).tolist()
+        line = pygame.draw.line
+        for c, a, b, wi in zip(cols, tail_i, head_i, w):
+            line(surf, c, a, b, wi)
+        # A soft glow on the young, bright ones (additive).
+        young = np.flatnonzero(frac < 0.35)
+        if young.size:
+            g = Explosion._spark_glow(self.ui.px(7))
+            half = g.get_width() // 2
+            surf.fblits([(g, (head_i[i][0] - half, head_i[i][1] - half)) for i in young.tolist()],
+                        pygame.BLEND_RGB_ADD)
+
+    _glow_cache: dict = {}
+
+    @staticmethod
+    def _spark_glow(r: int) -> pygame.Surface:
+        g = Explosion._glow_cache.get(r)
+        if g is None:
+            g = pygame.Surface((r * 2, r * 2))
+            g.fill((0, 0, 0))
+            for k in range(r, 0, -1):
+                f = (1 - k / r) ** 2 * 0.35
+                pygame.draw.circle(g, (int(255 * f), int(190 * f), int(110 * f)), (r, r), k)
+            Explosion._glow_cache[r] = g
+        return g
 
 
 class Banner:

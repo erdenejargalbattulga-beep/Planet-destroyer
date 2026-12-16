@@ -80,8 +80,8 @@ SCORING
 -------
         score = 1000 * (U / E_spent)^(1/3)
 
-E_spent is the launch kinetic energy (1/2 m v^2) of EVERY shot you fired on
-the level, so misses and softening-up shots count.  Lighter and slower
+E_spent is the launch kinetic energy (1/2 m v^2) of every shot you fired on
+the level.  Softening-up hits count in full; clean misses count only 25%.  Lighter and slower
 shots score more; let physics supply the energy - the Sun's pull, the
 target's own motion, its gravity, a good launch window.  Launch speeds
 below 1 km/s count as 1 km/s.

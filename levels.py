@@ -18,31 +18,35 @@ class Level:
     blurb: str
     speed: float          # suggested launch speed [m/s]
     horizon: float        # how far ahead the targeting computer looks [s]
-    stars: Tuple[int, int]  # scores for 2 and 3 stars (1 star = destroyed)
+    stars: Tuple[int, int]  # scores for 2 and 3 stars (1 star = destroyed).  Set from the
+                            # targeting computer's own shot at the suggested speed ("par"):
+                            # 2 stars ~ 45% of par, 3 stars ~ 80% of par (about 2x its energy).
 
 
 LEVELS: List[Level] = [
     Level(MOON, "Our neighbour, 384,000 km out. From Earth it looks big - but a heavy "
-                "slug has to fight Earth's gravity the whole way.", 12.0e3, 120 * DAY, (1500, 3000)),
+                "slug has to fight Earth's gravity the whole way.", 12.0e3, 120 * DAY, (300, 500)),
     Level(MARS, "The classic transfer. A launch window opens every 26 months - "
-                "and one is open right now.", 13.0e3, 3.0 * YEAR, (1500, 3000)),
+                "and one is open right now.", 13.0e3, 3.0 * YEAR, (450, 800)),
     Level(MERCURY, "Fall toward the Sun and let it speed your shot up. Small, fast "
-                   "and hard to catch.", 16.0e3, 2.0 * YEAR, (1500, 3000)),
+                   "and hard to catch.", 16.0e3, 2.0 * YEAR, (800, 1400)),
     Level(VENUS, "Earth's twin is heavy: breaking it takes a planet-sized slug. "
-                 "Maybe launch it from somewhere other than Earth.", 20.0e3, 2.0 * YEAR, (1500, 3000)),
+                 "Maybe launch it from somewhere other than Earth.", 20.0e3, 2.0 * YEAR, (200, 380)),
     Level(JUPITER, "The king: 10,000 times harder to break than Earth - but its gravity "
-                   "pulls everything in at twice Earth's orbital speed.", 250.0e3, 6.0 * YEAR, (1500, 3000)),
+                   "pulls everything in at twice Earth's orbital speed.", 250.0e3, 6.0 * YEAR, (475, 850)),
     Level(SATURN, "Light for its size - a gas giant you could float in water. "
-                  "Still a fortress.", 250.0e3, 10.0 * YEAR, (1500, 3000)),
+                  "Still a fortress.", 250.0e3, 10.0 * YEAR, (425, 750)),
     Level(URANUS, "An ice giant 19 AU away. A long trip unless you launch close.",
-          250.0e3, 15.0 * YEAR, (1500, 3000)),
+          250.0e3, 15.0 * YEAR, (450, 800)),
     Level(NEPTUNE, "The last giant, 30 AU out. Light takes four hours to get there.",
-          250.0e3, 20.0 * YEAR, (1500, 3000)),
+          250.0e3, 20.0 * YEAR, (425, 750)),
     Level(PLUTO, "A 1,200 km ball of ice 34 AU away. Easy to break - if you can "
-                 "hit it.", 120.0e3, 25.0 * YEAR, (1500, 3000)),
+                 "hit it.", 120.0e3, 25.0 * YEAR, (325, 600)),
 ]
 
 SHOTS_PER_LEVEL = 5
+MISS_ENERGY_SHARE = 0.25            # a shot that never touches the target counts
+                                      # only this share of its energy against your score
 SPEED_RANGE = (0.1e3, 1000.0e3)       # m/s
 PREVIEW_FRACTION = 0.6                # the tracking line covers this much of the way
 MASS_RANGE = (1e10, 1e28)             # kg

@@ -95,8 +95,8 @@ asks the App instead (`app.show_title()`, `app.show_levels()`,
 | Hit zones | `Prediction._classify_hit` | **Direct:** the shot touched the real surface. **Bullseye:** the inner 12% of the hitbox, full damage. **Outer:** the rest, 20–80% damage depending on how close to the centre. |
 | Knocked out of orbit | `Ephemeris.orbit_change` | If a hit or a close pass changes the orbit's size by more than 20%, or makes it very stretched (eccentricity over 0.5), or frees the planet completely, that is a win too. |
 | No-launch zone | `physics.no_launch_radius` | You can't put a launch station closer than 4 hitboxes to the target. |
-| Score | `physics.level_score` | 1000 × (U ÷ total launch energy of all your shots)^(1/3). Misses cost you, because their energy counts too. |
-| Stars | `levels.stars_for` | 1 star for winning, 2 or 3 stars for beating that level's score thresholds. |
+| Score | `physics.level_score` | 1000 × (U ÷ total launch energy of all your shots)^(1/3). Hits that only soften the target count in full; clean misses count 25% of their energy (`levels.MISS_ENERGY_SHARE`). |
+| Stars | `levels.stars_for` | 1 star for winning, 2 or 3 stars for beating that level's score thresholds (about 45% and 80% of what the targeting computer's own shot scores). |
 
 ---
 
@@ -216,8 +216,19 @@ The player never sees them (auto-aim was removed on purpose). They are used
 by the self-test to prove every level can be won.
 
 **9. `Debris`, `Runaway`: things flying after a hit.**
-- `Debris.ejecta` sprays chunks of rock out of the crater.
-- `Debris` also handles the shards of a shattered planet.
+- `Debris` handles the shards of a shattered planet. (`Debris.ejecta` still exists,
+  but a hit now uses `juice.RockBurst` instead: a short burst of rock that is
+  gone before you aim again.)
+- Debris left over after a shot that didn't win fades out at the end of the
+  shot and is cleared, so the sky is empty while you aim.
+- Every chunk feels the gravity of the Sun and every intact planet and moon,
+  and is absorbed if it crashes into one (`impacts` tells the screen to show
+  a spark). Rewinding brings crashed chunks back.
+- Left out on purpose: chunks pulling on each other (too slow, and too small
+  to see), and the broken planet's own pull (built into the chunks' speed).
+- `Debris.advance_all` moves all clouds together, at most `FRAME_STEPS`
+  steps a frame. After a jump of years, the debris catches up over the next
+  few frames instead of freezing the game.
 - `Runaway` is a planet that has been flung out of its orbit and is now
   falling freely.
 

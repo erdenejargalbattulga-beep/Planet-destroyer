@@ -11,11 +11,13 @@ import atexit
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from typing import Optional
 
 import pygame
@@ -30,7 +32,6 @@ from screens.base import Scene
 # Video background
 
 VIDEO_NAMES = ("Background.mp4", "Background_1.mp4")
-DECODE_SIZE = (1280, 720)          # decoded size; scaled to the window when drawn
 
 
 def _find_video() -> Optional[str]:
@@ -49,22 +50,39 @@ def _find_ffmpeg() -> Optional[str]:
 
 class MenuBackground:
     """Looping video plus twinkling stars. Use get_background(), then call
-    update() / draw() from any menu screen."""
+    update() / draw() from any menu screen.
+
+    Smooth playback, without stalling the game:
+      * ffmpeg (its own process, so truly in parallel) decodes straight to the
+        window size - no per-frame scaling on the game's thread.  A resize
+        restarts it at the same moment of the video.
+      * A reader thread keeps a few decoded frames queued; each one is shown
+        on its own slot of a steady video clock (24 fps -> exactly every 5th
+        frame at 120 Hz), not "whenever it happened to arrive".
+      * Once faded in, the frame is blitted opaque (no per-frame alpha blend).
+      * While no menu is on screen the clock stops, the queue fills up and the
+        decoder simply waits: it costs nothing.
+    """
+
+    BUFFER = 4                       # decoded frames queued ahead
+    MAX_DECODE = 1920 * 1080         # bigger windows: decode at this many pixels, then scale
 
     def __init__(self):
         self.video_path = _find_video()
         self.backend = "none"
-        self._frame: Optional[bytes] = None            # newest decoded RGB frame
-        self._seq, self._seen = 0, -1
-        self._small: Optional[pygame.Surface] = None   # frame at DECODE_SIZE
-        self._scaled: Optional[pygame.Surface] = None  # frame scaled to the window
-        self._scaled_for = (0, 0)
+        self.fps, self.duration = 24.0, 0.0
+        self._queue: deque = deque()                   # (generation, frame index, bytes)
+        self._lock = threading.Lock()
+        self._want: Optional[tuple] = None             # (window size, decode size) asked for by draw()
+        self._gen = 0                                  # bumped on every (re)start of the decoder
+        self._frame: Optional[pygame.Surface] = None   # frame on screen, in the display's format
+        self._frame_for: Optional[tuple] = None
+        self.play_t = 0.0                              # video clock [s]; runs only while a menu does
         self.video_alpha = 0.0                         # fades in once frames arrive
-        self._last_draw = 0.0                          # reader sleeps when menus are hidden
         self._running = True
         self._proc: Optional[subprocess.Popen] = None
         self.t = 0.0
-        self._layer: Optional[pygame.Surface] = None
+        self._star_sprites: dict = {}
 
         rng = random.Random(7)   # stars live in 0..1 coordinates, any window size works
         self.stars = [(rng.random(), rng.random(), rng.choice((1, 1, 2)),
@@ -76,39 +94,79 @@ class MenuBackground:
             print("[menu video] Background.mp4 not found next to main.py")
         atexit.register(self.close)
 
+    # ------------------------------------------------------------ decoding
+
+    def _probe(self, exe: str):
+        """Frame rate and length of the video, from ffmpeg's header dump."""
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            out = subprocess.run([exe, "-hide_banner", "-i", self.video_path], capture_output=True,
+                                 text=True, creationflags=flags, timeout=10).stderr
+            m = re.search(r"([\d.]+) fps", out)
+            if m:
+                self.fps = float(m.group(1))
+            m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", out)
+            if m:
+                self.duration = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        except Exception:
+            pass
+
     def _reader(self):
         exe = _find_ffmpeg()
         if not exe:
             print("[menu video] ffmpeg not found -> stars only. Fix: pip install imageio-ffmpeg")
             return
-        w, h = DECODE_SIZE
-        n = w * h * 3
-        cmd = [exe, "-loglevel", "error", "-stream_loop", "-1", "-re", "-i", self.video_path,
-               "-an", "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
-               "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+        self._probe(exe)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         try:
-            self._proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, creationflags=flags)
-            self.backend = "ffmpeg"
-            buf = bytearray(n)
-            view = memoryview(buf)
             while self._running:
-                while self._running and time.monotonic() - self._last_draw > 0.5:
-                    time.sleep(0.1)                    # no menu on screen: costs nothing
-                filled = 0
-                while self._running and filled < n:
-                    got = self._proc.stdout.readinto(view[filled:])
-                    if not got:
-                        break
-                    filled += got
-                if not self._running:
-                    return
-                if filled < n:
-                    err = self._proc.stderr.read().decode("utf-8", "replace").strip()
-                    raise RuntimeError(err.splitlines()[-1] if err else "no frames decoded")
-                self._frame = bytes(buf)
-                self._seq += 1
+                want = self._want
+                if want is None:
+                    time.sleep(0.05)
+                    continue
+                w, h = want[1]
+                n = w * h * 3
+                # Start where the clock is (after a resize: the same moment).
+                first = int(self.play_t * self.fps)
+                ss = (first / self.fps) % self.duration if self.duration > 0 else 0.0
+                # Scale to cover, to even sizes (yuv needs them), then crop exactly.
+                vf = (f"scale={w + w % 2}:{h + h % 2}:force_original_aspect_ratio=increase:"
+                      f"force_divisible_by=2,format=rgb24,crop={w}:{h}")
+                cmd = [exe, "-loglevel", "error", "-ss", f"{ss:.3f}", "-stream_loop", "-1",
+                       "-i", self.video_path, "-an", "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, creationflags=flags)
+                self._proc = proc
+                self.backend = "ffmpeg"
+                with self._lock:
+                    self._gen += 1
+                    gen = self._gen
+                    self._queue.clear()
+                k = 0
+                while self._running and self._want == want:
+                    if len(self._queue) >= self.BUFFER:
+                        time.sleep(0.003)                  # ahead of the clock: wait
+                        continue
+                    buf = bytearray(n)                     # a fresh buffer: no copy afterwards
+                    view, filled = memoryview(buf), 0
+                    while filled < n:
+                        got = proc.stdout.readinto(view[filled:])
+                        if not got:
+                            break
+                        filled += got
+                    if filled < n:
+                        if self._want != want or not self._running:
+                            break
+                        err = proc.stderr.read().decode("utf-8", "replace").strip()
+                        raise RuntimeError(err.splitlines()[-1] if err else "no frames decoded")
+                    with self._lock:
+                        if self._gen == gen:
+                            self._queue.append((gen, first + k, buf))
+                    k += 1
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         except Exception as exc:
             print("[menu video] ffmpeg failed -> stars only.", exc)
 
@@ -121,43 +179,70 @@ class MenuBackground:
             except Exception:
                 pass
 
+    # ------------------------------------------------------------ playback
+
     def update(self, dt: float):
         self.t += dt
-        if self._seq != self._seen and self._frame is not None:
-            self._seen = self._seq
-            self._small = pygame.image.frombuffer(self._frame, DECODE_SIZE, "RGB")
-            self._scaled_for = (0, 0)                  # rescale the new frame
-        if self._small is not None:
+        if self._frame is None and not self._queue:
+            return                                     # nothing decoded yet: clock waits
+        self.play_t += dt
+        target = int(self.play_t * self.fps)
+        newest = None
+        with self._lock:
+            while self._queue and (self._queue[0][0] != self._gen or self._queue[0][1] <= target):
+                item = self._queue.popleft()
+                if item[0] == self._gen:
+                    newest = item
+        if newest is not None and self._want is not None:
+            img = pygame.image.frombuffer(newest[2], self._want[1], "RGB")
+            if self._want[0] != self._want[1]:
+                img = pygame.transform.scale(img, self._want[0])   # only for huge windows
+            self._frame = img.convert() if pygame.display.get_surface() is not None else img
+            self._frame_for = self._want[0]
+        if self._frame is not None:
             self.video_alpha = min(255.0, self.video_alpha + 255.0 * dt / 1.2)
 
-    def _cover(self, size) -> pygame.Surface:
-        """Newest frame, scaled and cropped to fill `size`."""
-        if self._scaled is None or self._scaled_for != size:
-            sw, sh = DECODE_SIZE
-            tw, th = size
-            k = max(tw / sw, th / sh)
-            cw, ch = min(sw, int(tw / k + 0.5)), min(sh, int(th / k + 0.5))
-            crop = pygame.Rect((sw - cw) // 2, (sh - ch) // 2, cw, ch)
-            scale = pygame.transform.smoothscale if tw * th <= 2_300_000 else pygame.transform.scale
-            self._scaled = scale(self._small.subsurface(crop), size)
-            self._scaled_for = size
-        return self._scaled
+    def _decode_size(self, size):
+        w, h = size
+        if w * h <= self.MAX_DECODE:
+            return (w, h)
+        k = math.sqrt(self.MAX_DECODE / (w * h))
+        return (max(2, int(w * k)), max(2, int(h * k)))
+
+    def _star(self, r: int, level: int) -> pygame.Surface:
+        s = self._star_sprites.get((r, level))
+        if s is None:
+            b = level * 17                             # 0..255
+            s = pygame.Surface((r * 2 + 1, r * 2 + 1))
+            s.fill((0, 0, 0))
+            pygame.draw.circle(s, (b, b, b), (r, r), r)
+            self._star_sprites[(r, level)] = s
+        return s
 
     def draw(self, surf: pygame.Surface):
-        self._last_draw = time.monotonic()
         size = surf.get_size()
-        surf.fill(BG)
-        if self._small is not None:
-            img = self._cover(size)
-            img.set_alpha(int(self.video_alpha))
-            surf.blit(img, (0, 0))
-        if self._layer is None or self._layer.get_size() != size:
-            self._layer = pygame.Surface(size, pygame.SRCALPHA)
-        self._layer.fill((0, 0, 0, 0))
+        want = (size, self._decode_size(size))
+        if self._want != want:
+            self._want = want                          # the reader restarts ffmpeg at this size
+        if self._frame is not None and self._frame_for == size:
+            if self.video_alpha < 255:
+                surf.fill(BG)
+                self._frame.set_alpha(int(self.video_alpha))
+            else:
+                self._frame.set_alpha(None)            # opaque: a plain copy, no blending
+            surf.blit(self._frame, (0, 0))
+        elif self._frame is not None:
+            # Just resized: stretch the last frame until one at the new size arrives.
+            surf.blit(pygame.transform.scale(self._frame, size), (0, 0))
+        else:
+            surf.fill(BG)
+        # Twinkling stars, added straight onto the frame (no full-screen layer).
+        blits = []
         for x, y, r, speed, ph in self.stars:
-            b = int(90 + 165 * (0.5 + 0.5 * math.sin(ph + self.t * speed)))
-            pygame.draw.circle(self._layer, (b, b, b, b), (int(x * size[0]), int(y * size[1])), r)
-        surf.blit(self._layer, (0, 0))
+            b = 90 + 165 * (0.5 + 0.5 * math.sin(ph + self.t * speed))
+            level = int(b * b / 255 / 17 + 0.5)        # alpha-blended look: brightness^2
+            blits.append((self._star(r, level), (int(x * size[0]) - r, int(y * size[1]) - r)))
+        surf.fblits(blits, pygame.BLEND_RGB_ADD)
 
 
 _BACKGROUND: Optional[MenuBackground] = None

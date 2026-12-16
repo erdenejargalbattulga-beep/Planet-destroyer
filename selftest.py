@@ -11,6 +11,7 @@ from physics import (
     AU,
     BODIES,
     DAY,
+    Debris,
     EARTH,
     EPOCH_T,
     Ephemeris,
@@ -228,6 +229,24 @@ def run_selftest() -> int:
     err = float(np.hypot(*(kick_num - pk.flyby_kick))) / float(np.hypot(*pk.flyby_kick))
     check("Graze kick matches integration", err < 0.02,
           f"{float(np.hypot(*pk.flyby_kick)):.1f} vs {float(np.hypot(*kick_num)):.1f} m/s ({err:.1%})")
+
+    # Debris: chunks aimed at Mars crash into it, and rewinding brings them back.
+    e8 = Ephemeris()
+    P8, V8 = e8.state(EPOCH_T)
+    deb = Debris.ejecta(e8, EARTH, EPOCH_T, P8[EARTH], V8[EARTH], np.array([1.0, 0.0]), 0.2, seed=3)
+    t_hit = 0.2 * DAY
+    goal = e8.positions(EPOCH_T + t_hit)[MARS]
+    deb.r[:] = goal + np.random.default_rng(4).normal(0, 2e5, deb.r.shape) - np.array([4e9, 0.0])
+    deb.v[:] = (goal - deb.r) / t_hit
+    start = deb.r.copy()
+    while deb.t != EPOCH_T + 2 * t_hit:
+        deb.advance_to(EPOCH_T + 2 * t_hit)
+    crashed = int((~deb.live).sum())
+    while deb.t != EPOCH_T:
+        deb.advance_to(EPOCH_T)
+    back = float(np.max(np.hypot(*(deb.r - start).T)))
+    check("Debris crashes into planets, rewinds back", crashed == len(deb.r) and deb.live.all()
+          and back < e8.radius[MARS], f"{crashed}/{len(deb.r)} crashed; rewind error {back / 1e3:.0f} km")
 
     check("Score: lighter and slower = more",
           shot_score(1e30, 1e20, 20e3) > shot_score(1e30, 1e21, 20e3) > shot_score(1e30, 1e21, 40e3))

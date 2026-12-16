@@ -7,6 +7,7 @@ Sits between effects and screens in the import chain:
 from __future__ import annotations
 
 import math
+import time
 from typing import Callable, Dict, Tuple
 
 import numpy as np
@@ -178,3 +179,248 @@ def draw_damage(surf, ui: UI, center, radius: float, damage: float, seed: int, t
         if len(pts) > 1:
             pygame.draw.lines(surf, (30, 14, 10), False, pts, max(2, ui.px(3)))
             pygame.draw.lines(surf, (255, 120, 40), False, pts, max(1, ui.px(1)))
+
+
+# =============================================================================
+# Debris: tumbling, lit rock sprites instead of dots
+# =============================================================================
+
+class DebrisLook:
+    """How one debris cloud is drawn.
+
+    Each chunk gets a size from a power law (lots of grit, a few real
+    boulders), one of a handful of irregular rock outlines, its own shade
+    and a spin.  Sprites are rendered once at 4x and smoothed down (soft
+    edges), lit from a fixed side so the rocks read as tumbling as they
+    turn, and cached.  Fresh chunks glow molten and cool over a few seconds;
+    the bigger ones drag a fading dust tail.  Everything visible is blitted
+    in one batch, so a full cloud costs a few milliseconds."""
+
+    N_SHAPES = 7
+    N_ANGLES = 24
+    SHADES = (0.55, 0.7, 0.85, 1.0)
+    COOL_TIME = 3.0                       # seconds for fresh debris to cool down
+
+    _sprites: Dict[tuple, pygame.Surface] = {}
+    _outlines: Dict[int, np.ndarray] = {}
+
+    def __init__(self, n: int, color, seed: int):
+        rng = np.random.default_rng(seed)
+        self.n = n
+        self.color = tuple(int(c) for c in color)
+        # Power law: size ~ u^-1 -> most chunks 1-3 px grit, a few boulders up to ~12 px.
+        self.size = np.clip(1.4 * rng.uniform(0.11, 1.0, n) ** -1.0, 1.0, 12.0)
+        self.shape = rng.integers(0, self.N_SHAPES, n)
+        self.shade = rng.integers(0, len(self.SHADES), n)
+        self.spin = rng.normal(0.0, 2.2, n) / np.sqrt(self.size)     # big rocks turn slower
+        self.phase = rng.uniform(0, 2 * math.pi, n)
+        self.cool = rng.uniform(0.6, 1.4, n)                        # small bits cool faster
+        self.cool *= np.sqrt(self.size / 3.0).clip(0.6, 1.5)
+
+    # ----------------------------------------------------------- sprites
+
+    @classmethod
+    def _outline(cls, shape: int) -> np.ndarray:
+        pts = cls._outlines.get(shape)
+        if pts is None:
+            rng = np.random.default_rng(1000 + shape)
+            m = int(rng.integers(6, 10))
+            ang = np.sort(rng.uniform(0, 2 * math.pi, m))
+            rad = rng.uniform(0.62, 1.0, m)
+            pts = np.stack([np.cos(ang) * rad, np.sin(ang) * rad], axis=1)
+            cls._outlines[shape] = pts
+        return pts
+
+    DIMS = 5                              # fade levels: 0 = full, DIMS = gone
+
+    @classmethod
+    def _sprite(cls, shape: int, px: int, shade: int, angle: int, color, dim: int = 0) -> pygame.Surface:
+        key = (shape, px, shade, angle, color, dim)
+        s = cls._sprites.get(key)
+        if s is not None:
+            return s
+        if len(cls._sprites) > 6000:
+            cls._sprites.clear()
+        k = 4                                                   # supersampling
+        size = px * 2 + 2
+        big = pygame.Surface((size * k, size * k), pygame.SRCALPHA)
+        c = size * k / 2
+        rock = lerp_color((58, 52, 50), color, 0.55)            # rock: the planet's tint, darker
+        f = cls.SHADES[shade]
+        keep = 1.0 - dim / cls.DIMS
+        base = tuple(int(x * f) for x in rock)
+        lit = lerp_color(BG, lerp_color(base, (255, 245, 230), 0.35), keep)
+        dark = lerp_color(BG, tuple(int(x * 0.45) for x in base), keep)
+        base = lerp_color(BG, base, keep)
+        if px <= 1:
+            pygame.draw.circle(big, base, (c, c), k * 1.1)
+        else:
+            th = 2 * math.pi * angle / cls.N_ANGLES
+            rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+            pts = cls._outline(shape) @ rot.T * (px * k)
+            poly = [(c + x, c + y) for x, y in pts]
+            pygame.draw.polygon(big, dark, poly)                # rim / shadow side
+            inner = [(c + x * 0.82 - px * k * 0.08, c + y * 0.82 - px * k * 0.08) for x, y in pts]
+            pygame.draw.polygon(big, base, inner)
+            hi = [(c + x * 0.45 - px * k * 0.28, c + y * 0.45 - px * k * 0.28) for x, y in pts]
+            pygame.draw.polygon(big, lit, hi)                   # lit from the upper left
+        s = pygame.transform.smoothscale(big, (size, size))
+        cls._sprites[key] = s
+        return s
+
+    # ----------------------------------------------------------- drawing
+
+    def draw(self, surf, ui: UI, cam, debris, now: float, fade: float = 1.0):
+        """A physics debris cloud (world positions); fade 1 = solid, 0 = gone."""
+        live = debris.live
+        if not live.any() or fade <= 0.02:
+            return
+        pts = cam.to_screen(debris.r[live])
+        idx = np.flatnonzero(live)
+        heat = np.clip(1.0 - (now - debris.born) / (self.COOL_TIME * self.cool[idx]), 0.0, 1.0)
+        tails = (debris.v[idx] - debris.centre_v) * cam.scale * 0.6 * 86400.0
+        tails[:, 1] = -tails[:, 1]
+        self.render(surf, ui, pts, idx, tails, heat, np.full(idx.size, fade), now)
+
+    def render(self, surf, ui: UI, pts, idx, tails, heat, fade, now: float):
+        """Draw chunks idx at screen points pts, with tail vectors (px, pointing
+        the way they move), heat 0..1 and fade 0..1 per chunk."""
+        w, h = surf.get_size()
+        on = ((pts[:, 0] > -20) & (pts[:, 0] < w + 20) & (pts[:, 1] > -20) & (pts[:, 1] < h + 20)
+              & (fade > 0.02))
+        if not on.any():
+            return
+        pts, idx, tails, heat, fade = pts[on], idx[on], tails[on], heat[on], fade[on]
+        size = self.size[idx] * ui.scale * (0.35 + 0.65 * fade)            # fading rocks shrink
+        px = np.clip(np.rint(size), 1, 16).astype(int)
+        dim = np.clip(np.rint((1 - fade) * self.DIMS), 0, self.DIMS - 1).astype(int)
+        heat = heat * fade
+
+        # Dust tails for the bigger or still-hot chunks (the grit would just be
+        # noise).  Positions and colours are worked out in bulk; heat and fade
+        # are binned so colours cache.
+        rel = np.array(tails, dtype=float)
+        L = np.hypot(*rel.T)
+        cap = ui.px(34)
+        rel *= np.minimum(1.0, cap / np.maximum(L, 1e-9))[:, None]
+        hbin = np.rint(heat * 8).astype(int)
+        tail = np.flatnonzero(((size >= 3.0) | (heat > 0.25)) & (np.minimum(L, cap) > 3))
+        if tail.size:
+            # A tail tapers and fades in four pieces, thickest at the rock.
+            fr = np.array([1.0, 0.7, 0.45, 0.2, 0.0])
+            ends = np.rint(pts[tail][None, :, :] - fr[:, None, None] * rel[tail][None, :, :]).astype(int).tolist()
+            looks = ((0.10, 0.25), (0.2, 0.4), (0.32, 0.6), (0.45, 0.8))
+            widths = [np.maximum(1, np.rint(px[tail] * 0.55 * wf)).astype(int).tolist() for _, wf in looks]
+            fb = np.rint(fade[tail] * 4).astype(int).tolist()
+            cols = [[self._tail_color(int(hb), a * f / 4) for hb, f in zip(hbin[tail].tolist(), fb)]
+                    for a, _ in looks]
+            line = pygame.draw.line
+            for m in range(tail.size):
+                for k in range(4):
+                    line(surf, cols[k][m], ends[k][m], ends[k + 1][m], widths[k][m])
+
+        # Molten glow under the hot ones (additive), in a few cached levels.
+        hot = np.flatnonzero(heat > 0.05)
+        if hot.size:
+            gl = np.rint(heat[hot] * 6).astype(int)
+            gr = (px[hot] * 3 + 4).astype(int)
+            pos = np.rint(pts[hot] - gr[:, None]).astype(int).tolist()
+            surf.fblits([(self._glow(int(r), int(lv)), q) for r, lv, q in zip(gr, gl, pos)],
+                        pygame.BLEND_RGB_ADD)
+
+        # The rocks: tumbling sprites, all in one batch.
+        ang = ((self.phase[idx] + self.spin[idx] * now) / (2 * math.pi) * self.N_ANGLES).astype(int) % self.N_ANGLES
+        pos = np.rint(pts - (px + 1)[:, None]).astype(int).tolist()
+        sprite, color = self._sprite, self.color
+        surf.fblits([(sprite(sh, p_, sd, a_, color, dm), q) for sh, p_, sd, a_, dm, q in
+                     zip(self.shape[idx].tolist(), px.tolist(), self.shade[idx].tolist(), ang.tolist(),
+                         dim.tolist(), pos)])
+
+        # Still-glowing cores on top: a bright ember dot that fades as it cools.
+        core = np.flatnonzero(heat > 0.35)
+        if core.size:
+            cpos = np.rint(pts[core]).astype(int).tolist()
+            crad = np.maximum(1, (px[core] * 0.45 * heat[core]).astype(int)).tolist()
+            for q, r_, hb in zip(cpos, crad, hbin[core].tolist()):
+                pygame.draw.circle(surf, self._ember_color(hb), q, r_)
+
+    _colors: Dict[tuple, tuple] = {}
+
+    def _tail_color(self, hb: int, a: float):
+        key = ("tail", self.color, hb, a)
+        c = self._colors.get(key)
+        if c is None:
+            rock = lerp_color((58, 52, 50), self.color, 0.55)
+            c = lerp_color(BG, lerp_color(rock, (255, 150, 60), hb / 8), a)
+            self._colors[key] = c
+        return c
+
+    def _ember_color(self, hb: int):
+        key = ("ember", hb)
+        c = self._colors.get(key)
+        if c is None:
+            c = heat_color(0.4 + 0.6 * hb / 8)
+            self._colors[key] = c
+        return c
+
+    _glows: Dict[tuple, pygame.Surface] = {}
+
+    def _glow(self, r: int, lvl: int) -> pygame.Surface:
+        key = (r, lvl)
+        g = self._glows.get(key)
+        if g is None:
+            h = lvl / 6
+            g = glow(r, tuple(int(c * h) for c in heat_color(0.25 + 0.5 * h)))
+            self._glows[key] = g
+        return g
+
+
+class RockBurst:
+    """Chunks blasted off a planet that survives a hit: a violent spray of
+    tumbling rocks (screen space, anchored to the moving planet) that bursts
+    out fast, slows, cools, shrinks and is gone within LIFE seconds - well
+    before the next shot is aimed."""
+
+    LIFE = (1.2, 2.6)
+
+    def __init__(self, ui: UI, color, anchor: Callable[[], np.ndarray], toward, damage: float, seed: int):
+        rng = np.random.default_rng(seed)
+        damage = min(1.0, max(0.0, damage))
+        n = int(70 + 190 * damage)
+        tx, ty = float(toward[0]), float(toward[1])
+        base = math.atan2(ty, tx) if tx or ty else rng.uniform(0, 2 * math.pi)
+        cone = rng.random(n) < 0.75                          # most of it out of the crater side
+        ang = np.where(cone, base + rng.normal(0, 0.5, n), rng.uniform(0, 2 * math.pi, n))
+        u = np.stack([np.cos(ang), np.sin(ang)], axis=1)
+        top = (700 + 900 * damage) * ui.scale                # px/s: violent
+        spd = top * rng.uniform(0.15, 1.0, n) ** 0.7
+        self.look = DebrisLook(n, color, seed)
+        spd /= np.sqrt(self.look.size / 2.0).clip(1.0, 2.2)   # boulders fly slower than grit
+        self.p = u * rng.uniform(2, 12, n)[:, None] * ui.scale
+        self.v = u * spd[:, None]
+        self.life = rng.uniform(*self.LIFE, n)
+        self.anchor = anchor
+        self.age = 0.0
+        self.idx = np.arange(n)
+
+    @property
+    def done(self) -> bool:
+        return self.age >= float(self.life.max())
+
+    def update(self, dt: float):
+        self.age += dt
+        self.p += self.v * dt
+        self.v *= math.exp(-2.6 * dt)                        # air-less, but it reads as a burst
+
+    def draw(self, surf, cam, ui: UI):
+        f = self.age / self.life
+        alive = f < 1.0
+        if not alive.any():
+            return
+        c = cam.to_screen(self.anchor())
+        pts = c[None, :] + self.p[alive]
+        fa = f[alive]
+        heat = np.clip(1.0 - self.age / (1.1 * self.look.cool[alive]), 0.0, 1.0)
+        fade = np.clip((1.0 - fa) / 0.45, 0.0, 1.0)          # solid, then fades over its last 45%
+        self.look.render(surf, ui, pts, self.idx[alive], self.v[alive] * 0.045, heat, fade,
+                         time.monotonic())

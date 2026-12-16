@@ -674,6 +674,11 @@ class Camera:
         self.goal_scale = self.scale
         self.shake = 0.0
         self._offset = (0.0, 0.0)
+        self._shake_t = 0.0
+        self._shake_phase = [random.uniform(0, 2 * math.pi) for _ in range(4)]
+        self._punch = 0.0                 # zoom punch: strength, and how long ago it started
+        self._punch_age = 1e9
+        self._punch_f = 1.0               # punch zoom factor currently applied to scale
 
     def to_screen(self, pts) -> np.ndarray:
         pts = np.asarray(pts, dtype=float)
@@ -699,13 +704,44 @@ class Camera:
             self.center = self.goal_center.copy()
             self.scale = self.goal_scale
 
+    def punch(self, amount: float):
+        """A quick zoom-in that eases back out (amount 0.1 = 10% closer)."""
+        self._punch = max(amount, 0.0)
+        self._punch_age = 0.0
+
     def update(self, dt: float, rate: float = 5.0):
         k = 1.0 - math.exp(-rate * dt)
-        self.center = self.center + (self.goal_center - self.center) * k
-        self.scale = math.exp(math.log(self.scale) + (math.log(self.goal_scale) - math.log(self.scale)) * k)
+        # Zoom in log space; move the centre so the goal point glides toward the
+        # middle of the screen at the same pace *in pixels*.  (Moving the centre
+        # in metres while zooming fast in log space flings the target off-screen
+        # half-way through a zoom-in.)
+        new_scale = math.exp(math.log(self.scale) + (math.log(self.goal_scale) - math.log(self.scale)) * k)
+        self.center = self.goal_center - (self.goal_center - self.center) * (self.scale * (1 - k) / new_scale)
+        self.scale = new_scale
+        self._update_punch(dt)
+        self.update_shake(dt)
+
+    def _update_punch(self, dt: float):
+        if self._punch_age > 3.0 and self._punch_f == 1.0:
+            return
+        self._punch_age += dt
+        t = self._punch_age
+        # Fast attack (~60 ms), slow release (~0.45 s): smooth both ways.
+        f = 1.0 + self._punch * (1 - math.exp(-t / 0.06)) * math.exp(-t / 0.45)
+        if t > 3.0:
+            f = 1.0
+        self.scale = float(np.clip(self.scale * f / self._punch_f, self.MIN_SCALE, self.MAX_SCALE))
+        self._punch_f = f
+
+    def update_shake(self, dt: float):
+        """Smooth shake: a few incommensurate sine waves rather than a new
+        random jump every frame (which looks like static at high frame rates)."""
+        self._shake_t += dt
         if self.shake > 0.05:
-            a = self.shake
-            self._offset = (random.uniform(-a, a), random.uniform(-a, a))
+            a, t, ph = self.shake, self._shake_t, self._shake_phase
+            x = 0.65 * math.sin(t * 37.0 + ph[0]) + 0.35 * math.sin(t * 61.0 + ph[1])
+            y = 0.65 * math.sin(t * 41.0 + ph[2]) + 0.35 * math.sin(t * 67.0 + ph[3])
+            self._offset = (a * x, a * y)
             self.shake *= math.exp(-6.0 * dt)
         else:
             self._offset = (0.0, 0.0)
