@@ -73,6 +73,7 @@ from ui import (
     PANEL_EDGE,
     SI_MASS,
     SI_SPEED,
+    SPIN_SECONDS,
     SPEED_REFS,
     Slider,
     TEXT,
@@ -146,6 +147,10 @@ class PlayScene(Scene):
         self.result = None
         self.result_rate = 1.5 * DAY
         self.paused = False
+        self.help_open = (
+            level_index == 0
+            and not app.save.moon_tutorial_completed
+        )
         self.toast = ("", 0.0)
         self.world_t = self.t_launch
         self.overlay_buttons: List[Button] = []
@@ -185,7 +190,14 @@ class PlayScene(Scene):
         self.btn_station = Button("STATION", self.start_placing, "normal", hint="P", size="small")
         self.btn_fire = Button("FIRE", self.fire, "fire", hint="Space", size="h2")
         self.btn_menu = Button("MENU", self.open_pause, "ghost", hint="Esc", size="small")
-        self.btn_help = Button("HELP", app.show_help, "ghost", hint="H", size="small")
+        self.btn_help = Button("HELP", self.open_help, "ghost", hint="H", size="small")
+
+        self.btn_help_close = Button(
+            "GOT IT — LET'S PLAY",
+            self.close_help,
+            "primary",
+            size="h2"
+        )
         self.widgets = ([self.speed_slider, self.mass_slider, self.dial, self.btn_wait,
                          self.btn_earth, self.btn_station, self.btn_fire] + self.btn_date)
 
@@ -210,6 +222,25 @@ class PlayScene(Scene):
         self.card = pygame.Rect(r.right - w - ui.px(12), ui.px(12), w, ui.px(250))
         x = self.card.x + ui.px(14)
         self.mass_slider.rect = pygame.Rect(x, self.card.y + ui.px(126), w - ui.px(28), ui.px(10))
+
+        # Help window
+        help_w = min(ui.px(620), r.w - ui.px(40))
+        help_h = min(ui.px(440), r.h - ui.px(40))
+
+        self.help_panel = pygame.Rect(0, 0, help_w, help_h)
+        self.help_panel.center = r.center
+
+        button_w = min(ui.px(240), help_w - ui.px(40))
+        button_h = ui.px(46)
+
+        self.btn_help_close.rect = pygame.Rect(
+            0, 0, button_w, button_h
+        )
+
+        self.btn_help_close.rect.centerx = self.help_panel.centerx
+        self.btn_help_close.rect.bottom = self.help_panel.bottom - ui.px(24)
+
+
         self._layout_overlay()
 
     def _old_layout(self):
@@ -925,6 +956,8 @@ class PlayScene(Scene):
         score = level_score(self.U0, self.energy_spent)
         lv = self.level
         new_best = self.app.save.record(lv, score)
+        if self.level_index == 0:
+            self.app.save.complete_moon_tutorial()
         name = BODIES[self.T].name.upper()
         hit = pred.kind == "hit"
         self.result = {"win": True, "score": score, "stars": stars_for(lv, score), "new_best": new_best,
@@ -1052,6 +1085,18 @@ class PlayScene(Scene):
             self._back_to_aim()
 
     # ----------------------------------------------------------- overlays
+    def open_help(self):
+        self.help_open = True
+
+    # Cancel any unfinished aiming action
+        self.sling = None
+        self.sling_pos = None
+
+
+    def close_help(self):
+        self.help_open = False
+
+
 
     def open_pause(self):
         if self.state == "result":
@@ -1119,6 +1164,24 @@ class PlayScene(Scene):
 
     def handle(self, ev):
         app = self.app
+
+        if self.help_open:
+
+            if ev.type == pygame.KEYDOWN:
+                if ev.key in (
+                    pygame.K_ESCAPE,
+                    pygame.K_RETURN,
+                    pygame.K_KP_ENTER,
+                    pygame.K_SPACE
+                 ):
+                    self.close_help()
+
+            self.btn_help_close.handle(ev, app)
+            return
+
+
+
+
         if self.overlay_buttons:
             for b in self.overlay_buttons:
                 if b.handle(ev, app):
@@ -1169,8 +1232,10 @@ class PlayScene(Scene):
         mods = pygame.key.get_mods()
         if k == pygame.K_ESCAPE:
             self.open_pause()
+
         elif k in (pygame.K_h, pygame.K_F1):
-            self.app.show_help()
+            self.open_help()
+
         elif k == pygame.K_1:
             self.view_overview()
         elif k == pygame.K_2:
@@ -1268,6 +1333,8 @@ class PlayScene(Scene):
     # ----------------------------------------------------------- update
 
     def update(self, dt):
+        if self.help_open:
+            return
         if self.hitstop > 0:                    # freeze-frame: the world holds, the camera still rattles
             self.hitstop -= dt
             self.cam.update_shake(dt)
@@ -1411,6 +1478,9 @@ class PlayScene(Scene):
         if self.paused:
             self._draw_pause(surf)
 
+        if self.help_open:
+            self._draw_help_overlay(surf)
+
     def _draw_simple_hud(self, surf):
         """Pause and help icons top-left."""
         ui = self.app.ui
@@ -1444,8 +1514,18 @@ class PlayScene(Scene):
         # Target and shots left.
         b = BODIES[T]
         y = card.y + ui.px(12)
-        pygame.draw.circle(surf, b.color, (x + ui.px(8), y + ui.px(11)), ui.px(7))
-        ui.blit(surf, b.name, (x + ui.px(22), y), "h2", TEXT, True)
+        ir = ui.px(13)                                    # icon radius: bigger than the old dot
+        ic = (x + ir, y + ui.px(11))
+        sprite = self.app.world._sprite(T, ir)            # the same PNG used on the map
+        if sprite is not None:
+            if not self.app.world._spin_frames(b.name.lower()):      # no spin sheet: turn it slowly
+                period = SPIN_SECONDS.get(T, 30.0)
+                angle = (time.monotonic() / abs(period) * 360.0) % 360.0
+                sprite = pygame.transform.rotozoom(sprite, angle if period < 0 else -angle, 1.0)
+            surf.blit(sprite, sprite.get_rect(center=ic))
+        else:                                             # no PNG: old dot
+            pygame.draw.circle(surf, b.color, ic, ui.px(7))
+        ui.blit(surf, b.name, (x + 2 * ir + ui.px(8), y), "h2", TEXT, True)
         for k in range(SHOTS_PER_LEVEL):
             filled = k < self.shots_left
             c = (right - ui.px(6) - k * ui.px(16), y + ui.px(11))
@@ -2016,6 +2096,92 @@ class PlayScene(Scene):
                 y += ui.px(22)
         for b in self.overlay_buttons:
             b.draw(surf, ui)
+
+    def _draw_help_overlay(self, surf):
+        ui = self.app.ui
+
+    # Darken the game screen
+        ui.veil(surf, (4, 6, 14, 205))
+
+        box = self.help_panel
+
+    # Main window
+        ui.panel(surf, box, PANEL, 245, GOLD)
+
+        x = box.x + ui.px(30)
+        y = box.y + ui.px(24)
+        text_width = box.w - ui.px(60)
+
+    # Title
+        ui.blit(
+            surf,
+            "HOW TO PLAY",
+            (box.centerx, y),
+            "h1",
+            TEXT,
+            True,
+            "midtop"
+        )
+
+        y += ui.px(55)
+
+        sections = [
+            (
+                "1. AIM AND SPEED",
+                "Click and hold anywhere on the map. Drag backwards "
+                "to choose your launch direction. A longer pull "
+                "means a faster shot."
+            ),
+            (
+                "2. UNDERSTAND THE INDICATORS",
+                "The arrow shows your launch direction. "
+                "The circular ring shows your power. "
+                "A fuller ring means a stronger, faster shot."
+            ),
+            (
+                "3. ADJUST MASS",
+                "Use the Mass slider in the planet information "
+                "panel. Heavier shots carry more energy."
+            ),
+            (
+                "4. LAUNCH!",
+                "Release the mouse button to fire. "
+                "Watch the predicted trajectory and learn "
+                "from every attempt."
+            ),
+        ]
+
+        for heading, description in sections:
+
+            ui.blit(
+                surf,
+                heading,
+                (x, y),
+                "h2",
+                GOLD
+            )
+
+            y += ui.px(24)
+
+            for line in ui.wrap(
+                description,
+                "body",
+                text_width
+            ):
+                ui.blit(
+                    surf,
+                    line,
+                    (x, y),
+                    "body",
+                    TEXT
+                )
+
+                y += ui.px(20)
+
+            y += ui.px(10)
+
+    # Close button
+        self.btn_help_close.draw(surf, ui)
 
     def _draw_pause(self, surf):
         ui = self.app.ui

@@ -22,6 +22,7 @@ class SaveData:
     def __init__(self):
         self.best: Dict[str, int] = {}
         self.sound = True
+        self.moon_tutorial_completed=False
         self.load()
 
     def load(self):
@@ -30,6 +31,9 @@ class SaveData:
                 data = json.load(f)
             self.best = {str(k): int(v) for k, v in data.get("best", {}).items()}
             self.sound = bool(data.get("sound", True))
+            self.moon_tutorial_completed = bool(
+            data.get("moon_tutorial_completed", False)
+                )
         except Exception:
             pass
 
@@ -38,7 +42,12 @@ class SaveData:
             os.makedirs(SAVE_DIR, exist_ok=True)
             tmp = SAVE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"version": 1, "best": self.best, "sound": self.sound}, f, indent=1)
+                json.dump({
+                    "version": 1,
+                    "best": self.best,
+                    "sound": self.sound,
+                    "moon_tutorial_completed": self.moon_tutorial_completed
+                    }, f, indent=1)
             os.replace(tmp, SAVE_FILE)
         except Exception:
             pass
@@ -50,6 +59,10 @@ class SaveData:
             self.save()
             return True
         return False
+
+    def complete_moon_tutorial(self):
+        self.moon_tutorial_completed = True
+        self.save()
 
     def total_stars(self) -> int:
         return sum(stars_for(lv, self.best.get(BODIES[lv.target].name, 0)) for lv in LEVELS)

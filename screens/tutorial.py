@@ -27,7 +27,7 @@ class Tutorial:
                 "mass"
             ),
             (
-                "3. CLICK THE MAP TO AIM!",
+                "3. DRAG THE MAP TO AIM!",
                 "dial",
                 "angle"
             ),
