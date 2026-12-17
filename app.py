@@ -13,7 +13,13 @@ from saves import SaveData
 from sounds import Sounds
 from ui import UI, WorldView, enable_hidpi
 from screens.base import Scene
-from screens.menu import LevelSelectScene, TitleScene
+from screens.menu import (
+    LevelSelectScene,
+    TitleScene,
+    ProfileSelectScene,
+    NewPlayerScene,
+    ScoreboardScene
+)
 from screens.play import PlayScene
 from screens.help import HelpOverlay
 
@@ -52,13 +58,45 @@ class App:
         self.scene = scene
 
     # Screens ask the App to switch screens, so they never import each other.
-    def show_title(self):
+    '''def show_title(self):
         self.goto(TitleScene(self))
 
     def show_levels(self):
         self.goto(LevelSelectScene(self))
 
     def play(self, level_index: int):
+        self.goto(PlayScene(self, level_index))'''
+
+    def show_title(self):
+        self.goto(TitleScene(self))
+
+    def show_profiles(self):
+        self.goto(ProfileSelectScene(self))
+
+    def show_new_player(self):
+        self.goto(NewPlayerScene(self))
+
+    def show_scoreboard(self):
+        self.goto(ScoreboardScene(self))
+
+    def show_levels(self):
+        self.goto(LevelSelectScene(self))
+
+    def create_profile(self, name):
+        error = self.save.create_profile(name)
+
+        if error:
+            return error
+
+        self.play(0)
+        return None
+
+    def continue_profile(self, profile_id):
+        if self.save.select_profile(profile_id):
+            self.play(self.save.last_level_index)
+
+    def play(self, level_index: int):
+        self.save.last_level_index = level_index
         self.goto(PlayScene(self, level_index))
 
     def quit(self):

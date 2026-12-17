@@ -147,10 +147,10 @@ class PlayScene(Scene):
         self.result = None
         self.result_rate = 1.5 * DAY
         self.paused = False
-        self.help_open = (
-            level_index == 0
-            and not app.save.moon_tutorial_completed
-        )
+        self.help_open = False
+
+        if level_index == 0 and not app.save.moon_tutorial_completed:
+            app.show_help()
         self.toast = ("", 0.0)
         self.world_t = self.t_launch
         self.overlay_buttons: List[Button] = []
@@ -1086,7 +1086,7 @@ class PlayScene(Scene):
 
     # ----------------------------------------------------------- overlays
     def open_help(self):
-        self.help_open = True
+        self.app.show_help()
 
     # Cancel any unfinished aiming action
         self.sling = None

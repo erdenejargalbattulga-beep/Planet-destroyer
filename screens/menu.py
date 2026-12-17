@@ -373,9 +373,11 @@ class TitleScene(Scene):
         self.age = 0.0
         self.focus = 0
         self.buttons = [
-            MenuButton("PLAY", lambda: app.play(0), primary=True),
-            MenuButton("HOW TO PLAY", lambda: app.show_help()),
-            MenuButton("QUIT", app.quit),
+         MenuButton("CONTINUE", lambda: app.show_profiles(), primary=True),
+        MenuButton("NEW GAME", lambda: app.show_new_player()),
+        MenuButton("SCOREBOARD", lambda: app.show_scoreboard()),
+        MenuButton("HOW TO PLAY", lambda: app.show_help()),
+        MenuButton("QUIT", app.quit),
         ]
         self.layout()
 
@@ -464,6 +466,460 @@ class TitleScene(Scene):
             ui.veil(surf, (0, 0, 0, int(255 * (1 - self.age / 0.7) ** 2)))
 
 # This Is For The Level Select
+
+class ProfileSelectScene(Scene):
+    def __init__(self, app):
+        super().__init__(app)
+        self.bg = get_background()
+        self.scroll = 0
+        self.rows = []
+
+        self.back = Button(
+            "BACK",
+            lambda: app.show_title(),
+            "ghost",
+            hint="Esc"
+        )
+
+        self.layout()
+
+    def layout(self):
+        ui = self.app.ui
+        r = self.app.screen.get_rect()
+
+        self.back.rect = pygame.Rect(
+            ui.px(24), ui.px(24), ui.px(120), ui.px(40)
+        )
+
+        profiles = self.app.save.profiles
+
+        top = ui.px(160)
+        bottom = r.h - ui.px(100)
+        row_h = ui.px(78)
+
+        self.visible_count = max(
+            1, (bottom - top) // row_h
+        )
+
+        max_scroll = max(0, len(profiles) - self.visible_count)
+        self.scroll = max(0, min(self.scroll, max_scroll))
+
+        self.rows = []
+
+        bw = min(ui.px(620), r.w - ui.px(100))
+        bx = r.centerx - bw // 2
+
+        for i, profile in enumerate(profiles):
+            visible_i = i - self.scroll
+
+            if not 0 <= visible_i < self.visible_count:
+                continue
+
+            y = top + visible_i * row_h
+
+            button = MenuButton(
+                f"CONTINUE  -  {profile['name']}",
+                lambda pid=profile["id"]: self.app.continue_profile(pid),
+                primary=(profile["id"] == self.app.save.active_profile_id)
+            )
+
+            button.rect = pygame.Rect(
+                bx, y, bw, ui.px(50)
+            )
+
+            self.rows.append((button, profile, y))
+
+    def handle(self, ev):
+        if self.back.handle(ev, self.app):
+            return
+
+        if ev.type == pygame.MOUSEWHEEL:
+            self.scroll -= ev.y
+            self.layout()
+            return
+
+        if ev.type == pygame.MOUSEMOTION:
+            for button, profile, y in self.rows:
+                button.target = button.rect.collidepoint(ev.pos)
+
+        for button, profile, y in self.rows:
+            if button.handle(ev, self.app):
+                return
+
+        if ev.type == pygame.KEYDOWN:
+            if ev.key == pygame.K_ESCAPE:
+                self.app.show_title()
+
+    def update(self, dt):
+        self.bg.update(dt)
+
+        for button, profile, y in self.rows:
+            button.update(dt)
+
+    def draw(self, surf):
+        ui = self.app.ui
+        r = surf.get_rect()
+
+        self.bg.draw(surf)
+        surf.blit(_shade(r.size), (0, 0))
+
+        spaced(
+            ui, surf, "PLAYER PROFILES",
+            (r.centerx, ui.px(90)),
+            "h1", TEXT, True, 5, anchor="center"
+        )
+
+        if not self.app.save.profiles:
+            ui.blit(
+                surf,
+                "No players yet. Choose NEW GAME to create one.",
+                (r.centerx, r.centery),
+                "body", DIM, anchor="center"
+            )
+
+        for button, profile, y in self.rows:
+            button.draw(surf, ui)
+
+            stars = self.app.save.profile_total_stars(profile)
+            score = self.app.save.profile_best_score(profile)
+
+            ui.blit(
+                surf,
+                f"{stars} / {3 * len(LEVELS)} stars     Best score: {score:,}",
+                (button.rect.x + ui.px(16), y + ui.px(65)),
+                "tiny", DIM
+            )
+
+        if len(self.app.save.profiles) > self.visible_count:
+            ui.blit(
+                surf,
+                "Scroll to see more players",
+                (r.centerx, r.bottom - ui.px(55)),
+                "tiny", FAINT, anchor="center"
+            )
+
+        self.back.draw(surf, ui)
+
+
+
+class NewPlayerScene(Scene):
+    def __init__(self, app):
+        super().__init__(app)
+        self.bg = get_background()
+        self.name = ""
+        self.error = ""
+
+        self.create_button = MenuButton(
+            "CREATE PLAYER",
+            self.create,
+            primary=True
+        )
+
+        self.back = Button(
+            "BACK",
+            lambda: app.show_title(),
+            "ghost",
+            hint="Esc"
+        )
+
+        self.layout()
+
+    def layout(self):
+        ui = self.app.ui
+        r = self.app.screen.get_rect()
+
+        bw = min(ui.px(360), r.w - ui.px(80))
+
+        self.input_rect = pygame.Rect(
+            r.centerx - bw // 2,
+            r.centery - ui.px(30),
+            bw,
+            ui.px(54)
+        )
+
+        self.create_button.rect = pygame.Rect(
+            r.centerx - bw // 2,
+            r.centery + ui.px(55),
+            bw,
+            ui.px(54)
+        )
+
+        self.back.rect = pygame.Rect(
+            ui.px(24), ui.px(24), ui.px(120), ui.px(40)
+        )
+
+    def create(self):
+        error = self.app.create_profile(self.name)
+
+        if error:
+            self.error = error
+
+    def handle(self, ev):
+        if self.back.handle(ev, self.app):
+            return
+
+        if self.create_button.handle(ev, self.app):
+            return
+
+        if ev.type == pygame.KEYDOWN:
+            if ev.key == pygame.K_ESCAPE:
+                self.app.show_title()
+
+            elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                self.create()
+
+            elif ev.key == pygame.K_BACKSPACE:
+                self.name = self.name[:-1]
+                self.error = ""
+
+            else:
+                ch = getattr(ev, "unicode", "")
+
+                if ch and ch.isprintable() and len(self.name) < 20:
+                    self.name += ch
+                    self.error = ""
+
+        elif ev.type == pygame.MOUSEMOTION:
+            self.create_button.target = (
+                self.create_button.rect.collidepoint(ev.pos)
+            )
+
+    def update(self, dt):
+        self.bg.update(dt)
+        self.create_button.update(dt)
+
+    def draw(self, surf):
+        ui = self.app.ui
+        r = surf.get_rect()
+
+        self.bg.draw(surf)
+        surf.blit(_shade(r.size), (0, 0))
+
+        spaced(
+            ui, surf, "NEW PLAYER",
+            (r.centerx, r.centery - ui.px(150)),
+            "h1", TEXT, True, 5, anchor="center"
+        )
+
+        ui.blit(
+            surf,
+            "Enter your name to begin your journey",
+            (r.centerx, r.centery - ui.px(85)),
+            "body", DIM, anchor="center"
+        )
+
+        pygame.draw.rect(
+            surf, (20, 26, 48),
+            self.input_rect,
+            border_radius=ui.px(6)
+        )
+
+        pygame.draw.rect(
+            surf, ACCENT,
+            self.input_rect,
+            2,
+            border_radius=ui.px(6)
+        )
+
+        shown_name = self.name if self.name else "Player name..."
+        name_color = TEXT if self.name else FAINT
+
+        ui.blit(
+            surf,
+            shown_name,
+            (self.input_rect.centerx, self.input_rect.centery),
+            "body", name_color, anchor="center"
+        )
+
+        if self.error:
+            ui.blit(
+                surf,
+                self.error,
+                (r.centerx, self.create_button.rect.bottom + ui.px(20)),
+                "small", WARN, anchor="center"
+            )
+
+        self.create_button.draw(surf, ui)
+        self.back.draw(surf, ui)
+
+
+class ScoreboardScene(Scene):
+    def __init__(self, app):
+        super().__init__(app)
+        self.bg = get_background()
+        self.scroll = 0
+        self.rows = []
+
+        self.back = Button(
+            "BACK",
+            lambda: app.show_title(),
+            "ghost",
+            hint="Esc"
+        )
+
+        self.layout()
+
+    def layout(self):
+        ui = self.app.ui
+        r = self.app.screen.get_rect()
+
+        self.back.rect = pygame.Rect(
+            ui.px(24), ui.px(24), ui.px(120), ui.px(40)
+        )
+
+        table_w = min(ui.px(900), r.w - ui.px(80))
+        table_h = r.h - ui.px(250)
+
+        self.table_rect = pygame.Rect(
+            r.centerx - table_w // 2,
+            ui.px(150),
+            table_w,
+            table_h
+        )
+
+        self.header_h = ui.px(52)
+        self.row_h = ui.px(58)
+
+        self.visible_count = max(
+            1,
+            (table_h - self.header_h) // self.row_h
+        )
+
+        profiles = sorted(
+            self.app.save.profiles,
+            key=lambda p: (
+                -self.app.save.profile_best_score(p),
+                -self.app.save.profile_total_stars(p),
+                p["name"].casefold()
+            )
+        )
+
+        max_scroll = max(0, len(profiles) - self.visible_count)
+        self.scroll = max(0, min(self.scroll, max_scroll))
+
+        self.rows = profiles[
+            self.scroll:self.scroll + self.visible_count
+        ]
+
+    def handle(self, ev):
+        if self.back.handle(ev, self.app):
+            return
+
+        if ev.type == pygame.MOUSEWHEEL:
+            self.scroll -= ev.y
+            self.layout()
+            return
+
+        if ev.type == pygame.KEYDOWN:
+            if ev.key == pygame.K_ESCAPE:
+                self.app.show_title()
+
+    def update(self, dt):
+        self.bg.update(dt)
+
+    def draw(self, surf):
+        ui = self.app.ui
+        r = surf.get_rect()
+
+        self.bg.draw(surf)
+        surf.blit(_shade(r.size), (0, 0))
+
+        spaced(
+            ui, surf, "SCOREBOARD",
+            (r.centerx, ui.px(85)),
+            "h1", TEXT, True, 5, anchor="center"
+        )
+
+        table = self.table_rect
+        pad = ui.px(24)
+
+        name_x = table.x + pad
+        stars_x = table.x + int(table.w * 0.67)
+        score_x = table.right - pad
+
+        # Table header
+        header = pygame.Rect(
+            table.x,
+            table.y,
+            table.w,
+            self.header_h
+        )
+
+        ui.panel(surf, header, PANEL, 235, PANEL_EDGE)
+
+        ui.blit(
+            surf, "PLAYER",
+            (name_x, header.centery),
+            "small", DIM, True, anchor="midleft"
+        )
+
+        ui.blit(
+            surf, "TOTAL STARS",
+            (stars_x, header.centery),
+            "small", DIM, True, anchor="center"
+        )
+
+        ui.blit(
+            surf, "BEST SCORE",
+            (score_x, header.centery),
+            "small", DIM, True, anchor="midright"
+        )
+
+        if not self.rows:
+            ui.blit(
+                surf,
+                "No players yet.",
+                (table.centerx, table.centery),
+                "body", DIM, anchor="center"
+            )
+
+        # Player rows
+        for i, profile in enumerate(self.rows):
+            y = table.y + self.header_h + i * self.row_h
+
+            row = pygame.Rect(
+                table.x,
+                y,
+                table.w,
+                self.row_h - ui.px(4)
+            )
+
+            ui.panel(surf, row, PANEL, 190, PANEL_EDGE)
+
+            stars = self.app.save.profile_total_stars(profile)
+            score = self.app.save.profile_best_score(profile)
+
+            ui.blit(
+                surf,
+                profile["name"],
+                (name_x, row.centery),
+                "body", TEXT, True, anchor="midleft"
+            )
+
+            ui.blit(
+                surf,
+                f"{stars} / {3 * len(LEVELS)}",
+                (stars_x, row.centery),
+                "body", GOLD, True, anchor="center"
+            )
+
+            ui.blit(
+                surf,
+                f"{score:,}",
+                (score_x, row.centery),
+                "body", TEXT, True, anchor="midright"
+            )
+
+        if len(self.app.save.profiles) > self.visible_count:
+            ui.blit(
+                surf,
+                "Scroll to see more players",
+                (r.centerx, table.bottom + ui.px(20)),
+                "tiny", FAINT, anchor="center"
+            )
+
+        self.back.draw(surf, ui)
+
 
 class LevelSelectScene(Scene):
     def __init__(self, app):
