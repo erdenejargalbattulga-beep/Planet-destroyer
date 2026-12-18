@@ -220,9 +220,14 @@ class PlayScene(Scene):
         self.btn_help.style = "normal"
         w = min(ui.px(290), r.w // 3)
         self.card = pygame.Rect(r.right - w - ui.px(12), ui.px(12), w, ui.px(250))
-        x = self.card.x + ui.px(14)
-        self.mass_slider.rect = pygame.Rect(x, self.card.y + ui.px(126), w - ui.px(28), ui.px(10))
 
+    # Bottom panel: mass slider + "how to shoot" text
+        bw = min(ui.px(820), r.w - ui.px(40))
+        self.bottom = pygame.Rect(0, 0, bw, ui.px(110))
+        self.bottom.midbottom = (r.centerx, r.bottom - ui.px(14))
+        self.mass_slider.rect = pygame.Rect(self.bottom.x + ui.px(28), self.bottom.y + ui.px(62),
+                                    int(bw * 0.36), ui.px(10))
+        
         # Help window
         help_w = min(ui.px(620), r.w - ui.px(40))
         help_h = min(ui.px(440), r.h - ui.px(40))
@@ -1223,7 +1228,8 @@ class PlayScene(Scene):
         # Clicks on the card don't aim or pan; the wheel over it doesn't zoom.
         pos = getattr(ev, "pos", None) if ev.type != pygame.MOUSEWHEEL else pygame.mouse.get_pos()
         if (ev.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEWHEEL) and pos is not None
-                and self.card.collidepoint(pos)):
+            and (self.card.collidepoint(pos)
+                or (self.state == "aim" and self.bottom.collidepoint(pos)))):
             return
         self._map_mouse(ev)
 
@@ -1465,12 +1471,17 @@ class PlayScene(Scene):
         if self.flash > 0.02:
             ui.veil(surf, (255, 240, 220, 200 * self.flash ** 2))
         self._draw_simple_hud(surf)
+
         if self.state != "result":
             self._draw_card(surf)
+
+        if self.state == "aim":
+            self._draw_bottom_panel(surf)
+
         text, until = self.toast
         if text and time.monotonic() < until:
             img = ui.text(text, "body", TEXT)
-            r = img.get_rect(midbottom=(self.cam.rect.centerx, self.cam.rect.bottom - ui.px(40)))
+            r = img.get_rect(midbottom=(self.cam.rect.centerx, self.bottom.top - ui.px(16)))
             ui.panel(surf, r.inflate(ui.px(24), ui.px(12)), (20, 24, 44), 235)
             surf.blit(img, r)
         if self.state == "result" and self.result is not None:
@@ -1502,13 +1513,12 @@ class PlayScene(Scene):
         if self.state == "aim" and self.history:
             lines = [(l, c) for text, c in self.history[-1]["lines"][:4]
                      for l in ui.wrap(text, "small", right - x)[:2]][:5]
-        elif self.state == "aim":
-            lines = [("Drag back anywhere, let go to shoot.", DIM)]
+        
         elif self.state == "flight":
             lines = [("Hold Space to speed up, S to skip.", FAINT)]
         else:
             lines = []
-        y_text = card.y + ui.px(150)
+        y_text = card.y + ui.px(78)
         card.h = (y_text - card.y) + len(lines) * ui.px(17) + ui.px(10)
         ui.panel(surf, card, PANEL, 225)
         # Target and shots left.
@@ -1538,28 +1548,50 @@ class PlayScene(Scene):
         fill.w = max(1, int(bar.w * hp))
         pygame.draw.rect(surf, lerp_color(BAD, GOOD, hp), fill, border_radius=ui.px(4))
         ui.blit(surf, self._pct(hp), (right, y), "small", TEXT, True, "topright")
+
         # Your shot.
-        y += ui.px(26)
-        pygame.draw.line(surf, (40, 48, 80), (x, y), (right, y))
-        y += ui.px(8)
-        if self.state == "aim" or getattr(self, "flight_pred", None) is None:
-            speed, mass = self.speed, self.mass
-        else:
-            speed, mass = self.flight_pred.params.speed, self.flight_pred.params.mass
-        ui.blit(surf, "Speed", (x, y), "small", DIM)
-        ui.blit(surf, fmt_speed(speed, 3), (right, y), "small", TEXT, True, "topright")
-        y += ui.px(22)
-        ui.blit(surf, "Mass", (x, y), "small", DIM)
-        ui.blit(surf, fmt_mass(mass, 3), (right, y), "small", TEXT, True, "topright")
-        if self.state == "aim":
-            self.mass_slider.draw(surf, ui)
+       
         # Last shot / hint.
         y = y_text - ui.px(8)
-        pygame.draw.line(surf, (40, 48, 80), (x, y), (right, y))
+        if lines:
+            pygame.draw.line(surf, (40, 48, 80), (x, y), (right, y))
         y = y_text
         for text, col in lines:
             ui.blit(surf, text, (x, y), "small", col)
             y += ui.px(17)
+
+
+
+    def _draw_bottom_panel(self, surf):
+        """Bottom panel: mass slider on the left, how to shoot on the right."""
+        ui = self.app.ui
+        b = self.bottom
+        ui.panel(surf, b, PANEL, 225)
+        s = self.mass_slider.rect
+
+        # Left: mass
+        ui.blit(surf, "SET MASS", (s.x, b.y + ui.px(14)), "h2", GOLD, True)
+        ui.blit(surf, fmt_mass(self.mass, 3), (s.right, b.y + ui.px(16)),
+                "body", TEXT, True, "topright")
+        self.mass_slider.draw(surf, ui)
+        ui.blit(surf, "LIGHT", (s.x, s.bottom + ui.px(10)), "small", DIM)
+        ui.blit(surf, "HEAVY", (s.right, s.bottom + ui.px(10)), "small", DIM, anchor="topright")
+
+        # Divider
+        div_x = s.right + ui.px(28)
+        pygame.draw.line(surf, (40, 48, 80), (div_x, b.y + ui.px(14)), (div_x, b.bottom - ui.px(14)))
+
+        # Right: how to shoot (the text changes while you are pulling)
+        cx = (div_x + b.right) // 2
+        if self.sling is not None:
+            ui.blit(surf, "RELEASE TO SHOOT!", (cx, b.y + ui.px(12)), "h1", GOOD, True, "midtop")
+            ui.blit(surf, "Speed: " + fmt_speed(self.speed, 3), (cx, b.y + ui.px(48)),
+                    "h2", TEXT, True, "midtop")
+        else:
+            ui.blit(surf, "DRAG BACK ANYWHERE!", (cx, b.y + ui.px(12)), "h1", TEXT, True, "midtop")
+            ui.blit(surf, "LET GO TO SHOOT", (cx, b.y + ui.px(48)), "h1", GOLD, True, "midtop")
+        ui.blit(surf, "Longer pull = faster shot.  Heavy hits harder, but scores less.",
+                (cx, b.bottom - ui.px(26)), "small", DIM, anchor="midtop")
 
     def _draw_sling(self, surf):
         """The rubber band from the launch site while you pull, or a small
@@ -2140,8 +2172,8 @@ class PlayScene(Scene):
             ),
             (
                 "3. ADJUST MASS",
-                "Use the Mass slider in the planet information "
-                "panel. Heavier shots carry more energy."
+                "Use the Mass slider in the bottom panel. "
+                "Heavier shots carry more energy, but score less. "
             ),
             (
                 "4. LAUNCH!",
