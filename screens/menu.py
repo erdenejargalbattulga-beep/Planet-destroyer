@@ -237,13 +237,7 @@ class MenuBackground:
         else:
             surf.fill(BG)
         # Twinkling stars, added straight onto the frame (no full-screen layer).
-        blits = []
-        for x, y, r, speed, ph in self.stars:
-            b = 90 + 165 * (0.5 + 0.5 * math.sin(ph + self.t * speed))
-            level = int(b * b / 255 / 17 + 0.5)        # alpha-blended look: brightness^2
-            blits.append((self._star(r, level), (int(x * size[0]) - r, int(y * size[1]) - r)))
-        surf.fblits(blits, pygame.BLEND_RGB_ADD)
-
+       
 
 _BACKGROUND: Optional[MenuBackground] = None
 
