@@ -18,6 +18,8 @@ class Sounds:
     def __init__(self, enabled: bool):
         self.enabled = enabled
         self.sounds = {}
+        self.loop_channel = None
+        self.loop_name = ""
         try:
             if not pygame.mixer.get_init():
                 pygame.mixer.init(44100, -16, 2, 512)
@@ -75,9 +77,75 @@ class Sounds:
             parts.append(np.sin(2 * np.pi * f * np.arange(m) / sr) * env(m, 0.004, 0.25))
         self.sounds["win"] = make(np.concatenate(parts), 0.3)
 
-    def play(self, name: str):
+        # ---- juice --------------------------------------------------------
+        def tone(f, dur, decay, harm=0.35):
+            m = int(sr * dur)
+            t = np.arange(m) / sr
+            return (np.sin(2 * np.pi * f * t) + harm * np.sin(4 * np.pi * f * t)
+                    + 0.15 * np.sin(6 * np.pi * f * t)) * env(m, 0.003, decay)
+
+        # Trick chimes climb a major pentatonic scale: each trick in a chain
+        # rings one step higher.
+        penta = [0, 2, 4, 7, 9]
+        for i in range(12):
+            f = 523.25 * 2 ** ((12 * (i // 5) + penta[i % 5]) / 12)
+            self.sounds[f"chime{i}"] = make(tone(f, 0.5, 0.18) + 0.5 * tone(f * 1.5, 0.5, 0.1, 0.1), 0.3)
+        # Count-up ticks, also climbing.
+        for i in range(16):
+            f = 880 * 2 ** (i / 12)
+            m = int(sr * 0.05)
+            self.sounds[f"tick{i}"] = make(np.sin(2 * np.pi * f * np.arange(m) / sr) * env(m, 0.001, 0.012), 0.16)
+        n = int(sr * 0.5)                                 # the combo breaking
+        x = rng.normal(0, 1, n) * env(n, 0.001, 0.04) + 0.8 * sweep(900, 120, 0.5) * env(n, 0.002, 0.12)
+        self.sounds["crack"] = make(x, 0.35)
+        n = int(sr * 0.7)                                 # multiplier slamming down
+        x = sweep(90, 38, 0.7) * env(n, 0.001, 0.22) + 0.6 * rng.normal(0, 1, n) * env(n, 0.0005, 0.012)
+        self.sounds["slam"] = make(x, 0.7)
+        n = int(sr * 0.8)                                 # the breath before impact
+        x = brown(n) * np.linspace(0, 1, n) ** 2 + 0.3 * sweep(200, 900, 0.8) * np.linspace(0, 1, n) ** 3
+        x[-int(sr * 0.03):] *= np.linspace(1, 0, int(sr * 0.03))
+        self.sounds["whoosh"] = make(x, 0.45)
+        n = int(sr * 0.35)                                # a gem landing in the score
+        self.sounds["gem"] = make(tone(1567.98, 0.35, 0.07, 0.6), 0.12)
+        # The combo pulse: two bars at 128 bpm - kick, off-beat hats, a low pad.
+        beat = 60.0 / 128
+        n = int(sr * beat * 8)
+        x = np.zeros(n)
+        t = np.arange(n) / sr
+        for k in range(8):
+            a = int(k * beat * sr)
+            m = int(sr * 0.25)
+            seg = sweep(120, 45, 0.25) * env(m, 0.001, 0.07)
+            x[a:a + m] += seg[:max(0, min(m, n - a))]
+            h = a + int(beat * sr / 2)
+            mh = int(sr * 0.04)
+            if h + mh < n:
+                x[h:h + mh] += 0.25 * rng.normal(0, 1, mh) * env(mh, 0.001, 0.01)
+        x += 0.18 * np.sin(2 * np.pi * 55 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * t / (beat * 8)))
+        self.sounds["pulse"] = make(x, 0.5)
+
+    def play(self, name: str, volume: float = 1.0):
         if self.enabled and name in self.sounds:
             try:
-                self.sounds[name].play()
+                ch = self.sounds[name].play()
+                if ch is not None and volume != 1.0:
+                    ch.set_volume(max(0.0, min(1.0, volume)))
             except Exception:
                 pass
+
+    def loop(self, name: str, volume: float) -> None:
+        """Keep one looping sound going (the combo pulse) at this volume;
+        volume 0 stops it."""
+        try:
+            if not self.enabled or volume <= 0.001 or name not in self.sounds:
+                if self.loop_channel is not None:
+                    self.loop_channel.fadeout(400)
+                self.loop_channel, self.loop_name = None, ""
+                return
+            if self.loop_channel is None or self.loop_name != name or not self.loop_channel.get_busy():
+                self.loop_channel = self.sounds[name].play(loops=-1, fade_ms=600)
+                self.loop_name = name
+            if self.loop_channel is not None:
+                self.loop_channel.set_volume(min(1.0, volume))
+        except Exception:
+            self.loop_channel = None

@@ -100,7 +100,9 @@ from ui import (
     pick_unit,
 )
 from effects import Banner, Explosion
-from juice import DebrisLook, FloatText, RockBurst, Shockwave, blit_glow, draw_comet, draw_damage, glow
+from juice import (BarChunks, DebrisLook, FloatText, RockBurst, ScoreGem, Shockwave, blit_glow, combo_color,
+                   draw_combo_meter, draw_comet, draw_damage, glow)
+from style import TRICK_COLORS, find_tricks
 from screens.base import Scene
 
 
@@ -178,6 +180,29 @@ class PlayScene(Scene):
         self.overlay_buttons: List[Button] = []
         self.focus: Optional[TextField] = None
         self.outcome_win = False
+        # Juice: trick shots, combo, score gems, integrity ghost, pre-impact brace.
+        self.style_total = 0                  # trick points banked this level
+        self.flight_tricks: List = []         # every trick of the shot in the air
+        self.shot_tricks: List = []           # ... the ones not yet called out
+        self.trick_chain = 0
+        self.trick_points = 0                 # called out so far this flight
+        self.ui_fx: List = []                 # screen-space particles (gems, chunks)
+        self.callouts: List[dict] = []        # trick names, big in the middle of the screen
+        self.hp_seen = 1.0
+        self.hp_ghost = 1.0
+        self.hp_hold = 0.0
+        self._card_bar: Optional[pygame.Rect] = None
+        self._score_pos: Optional[Tuple[int, int]] = None
+        start_score = float(endless.total) if endless is not None else 0.0
+        self.score_shown = self.score_goal = start_score
+        self.score_kick = 0.0
+        self.combo_kick = 0.0
+        self.brace = 0.0
+        self.braced = False
+        self.result_age = 0.0
+        self._revealed = set()
+        if endless is not None and getattr(endless, "best_before", None) is None:
+            endless.best_before = dict(app.save.endless_best)
         self._make_widgets()
         self.layout()
         self.view_overview(snap=True)
@@ -631,7 +656,12 @@ class PlayScene(Scene):
         self.fx.append(Shockwave(lambda p=site: p, (170, 220, 255), ui.px(60 + 90 * power), 0.55))
         self.effects.append((Explosion(ui, (120, 190, 255), "small", seed=self.shots_fired),
                              lambda p=site: p))
-        self.assists = self._find_assists(pred, t0, t_end)
+        self.assists = []                    # planet assists are tricks now
+        self.flight_tricks = find_tricks(pred, eph, T)
+        self.shot_tricks = list(self.flight_tricks)
+        self.trick_chain = 0
+        self.trick_points = 0
+        self.braced = False
 
     @staticmethod
     def _playback_tables(segments, launch_ramp: float = 0.45, brake: float = 0.9, n: int = 400):
@@ -704,6 +734,17 @@ class PlayScene(Scene):
     def _flight_update(self, dt):
         keys = pygame.key.get_pressed()
         mult = 4.0 if (keys[pygame.K_SPACE] or keys[pygame.K_RSHIFT] or keys[pygame.K_LSHIFT]) else 1.0
+        # The breath before impact: the last moments before a hit on the
+        # target crawl, the world darkens and goes quiet - then BOOM.
+        pred = self.flight_pred
+        if (pred.kind == "hit" and pred.hit_body == self.T and self.play_seg == len(self.segments) - 1
+                and self.segments[self.play_seg][2] - self.play_age < 0.8):
+            if not self.braced:
+                self.braced = True
+                self.app.sounds.play("whoosh")
+                self.cam.punch(0.2)
+            self.brace = min(1.0, self.brace + dt * 3.0)
+            mult *= 0.3
         self.play_age += dt * mult
         while self.play_seg < len(self.segments):
             a, b, d = self.segments[self.play_seg]
@@ -718,11 +759,8 @@ class PlayScene(Scene):
             self._resolve()
             return
         self.world_t = self.flight_t
-        while self.assists and self.assists[0][0] <= self.flight_t:
-            _, b = self.assists.pop(0)
-            anchor = (lambda bb=b: self.eph.positions(self.world_t)[bb])
-            self.fx.append(FloatText("GRAVITY ASSIST!", anchor, (120, 220, 255), "h1", 1.8))
-            self.fx.append(Shockwave(anchor, (120, 220, 255), self.app.ui.px(70), 0.6, 3))
+        while self.shot_tricks and self.shot_tricks[0].t <= self.flight_t:
+            self._pop_trick(self.shot_tricks.pop(0))
         if self.play_seg == len(self.segments) - 1 and len(self.segments) > 1 and self.flight_focus >= 0:
             # The encounter: zoom in on the target and the shot.
             pred = self.flight_pred
@@ -733,6 +771,25 @@ class PlayScene(Scene):
                 P = P + off
             f = self.flight_focus
             self.cam.frame([P[f], p], margin=0.15, min_half=1.6 * hitbox_radius(self.eph.radius[f], f, f == self.T))
+
+    def _pop_trick(self, tr):
+        """Call a trick out where it happened: each one in a chain rings a
+        note higher and stacks a little higher on screen."""
+        ui = self.app.ui
+        col = TRICK_COLORS.get(tr.kind, GOLD)
+        k = self.trick_chain
+        self.trick_chain += 1
+        self.trick_points += tr.points
+        where = tr.pos.copy()
+        label = tr.label if k == 0 else f"{tr.label}  x{k + 1}"
+        # Big and dead centre (wherever the camera is), the points where it happened.
+        self.callouts.append({"text": label, "pts": tr.points, "col": col, "age": 0.0, "k": k})
+        self.callouts = self.callouts[-4:]
+        self.fx.append(FloatText(f"+{tr.points}", lambda q=where: q, GOLD, "h2", 1.5, 30 + 26 * k))
+        self.fx.append(Shockwave(lambda q=where: q, col, ui.px(80 + 20 * k), 0.55, 3))
+        self.app.sounds.play(f"chime{min(k, 11)}")
+        self.cam.punch(0.04 + 0.02 * min(k, 4))
+        self.cam.shake = max(self.cam.shake, ui.px(2 + min(k, 4)))
 
     def skip_flight(self):
         if self.state == "flight":
@@ -759,6 +816,12 @@ class PlayScene(Scene):
            means you win.
         """
         pred, eph, T = self.flight_pred, self.eph, self.T
+        while self.shot_tricks:                         # anything right at the end (the hit itself)
+            self._pop_trick(self.shot_tricks.pop(0))
+        if self.braced:                                 # ...and BOOM
+            self.app.sounds.play("slam")
+            self.flash = max(self.flash, 0.7)
+            self.cam.shake = max(self.cam.shake, self.app.ui.px(14))
         self.state = "outcome"
         self.outcome_age = 0.0
         self._follow_prev = None
@@ -893,6 +956,7 @@ class PlayScene(Scene):
         self.history.append({"n": self.shots_fired, "pred": pred, "lines": summary, "win": bool(win_kind),
                              "t_end": t_out, "t0": pred.params.t0})
         self.hit_target = events.get(T) == "damaged"
+        self._bank_tricks(events.get(T) in ("damaged", "destroyed", "knocked", "unbound"), bool(win_kind))
         if not win_kind and not self.hit_target:
             # A clean miss only counts a quarter of its energy against the score.
             self.energy_spent -= (1.0 - MISS_ENERGY_SHARE) * getattr(self, "shot_energy", 0.0)
@@ -927,6 +991,62 @@ class PlayScene(Scene):
         self.banner = Banner(title, sub, title_color)
         if not (hit and b not in (SUN, EARTH)):
             self.app.sounds.play("fail")
+
+    def _bank_tricks(self, target_hit: bool, won: bool):
+        """Tricks pay out only on a shot that hits the target.  In endless
+        mode they also feed the combo; a miss breaks it."""
+        ui, T = self.app.ui, self.T
+        pts = sum(tr.points for tr in self.flight_tricks)
+        anchor = (lambda: self.eph.positions(self.world_t)[T])
+        run = self.endless
+        if target_hit:
+            if won and self.shots_fired == 1:
+                pts += 250
+                self.fx.append(FloatText("ONE SHOT!", anchor, TRICK_COLORS["oneshot"], "big", 2.4, 150))
+            if pts:
+                self.style_total += pts
+                self.fx.append(FloatText(f"TRICKS +{pts:,}", anchor, GOLD, "h1", 2.2, 110))
+            if run is not None:
+                gained = (1 if self.flight_tricks else 0) + (1 if won and self.shots_fired == 1 else 0)
+                if gained:
+                    run.combo += gained
+                    run.best_combo = max(run.best_combo, run.combo)
+                    self.combo_kick = 1.0
+                    self.fx.append(FloatText(f"COMBO x{run.mult:g}!", anchor, combo_color(run.combo), "big", 2.0, 190))
+                    self.app.sounds.play(f"chime{min(11, 4 + run.combo)}")
+        else:
+            if pts:
+                self._toast(f"{len(self.flight_tricks)} trick{'s' if len(self.flight_tricks) != 1 else ''} "
+                            f"(+{pts:,}) lost - tricks only count when the shot hits.", 3.5)
+            if run is not None and run.combo > 0:
+                self.fx.append(FloatText(f"COMBO x{run.mult:g} LOST", anchor, BAD, "h1", 2.2, 120))
+                run.combo = 0
+                self.combo_kick = 1.0
+                self.app.sounds.play("crack")
+                self.cam.shake = max(self.cam.shake, ui.px(8))
+
+    def _spawn_gems(self, amount: int, start_world):
+        """Shards of the broken planet streak into the score counter."""
+        if amount <= 0:
+            return
+        start = self.cam.to_screen(np.asarray(start_world, dtype=float))
+        end = self._score_pos or (self.app.screen.get_width() - self.app.ui.px(90), self.app.ui.px(28))
+        n = 24
+        self.score_goal += amount
+        col = lerp_color(BODIES[self.T].color, GOLD, 0.5)
+        for k in range(n):
+            def arrive(k=k):
+                self.score_shown = min(self.score_goal, self.score_shown + amount / n)
+                self.score_kick = 1.0
+                self.app.sounds.play(f"tick{min(15, k * 16 // n)}", 0.8)
+            self.ui_fx.append(ScoreGem(start, end, col, 0.45 + 0.035 * k, arrive, seed=97 * k + self.shots_fired))
+
+    def _skip_wait(self):
+        """Any key / click hurries past a miss: no watching the replay."""
+        if self.state == "outcome" and (not self.outcome_win or self.outcome_age > 1.2):
+            self.outcome_age = max(self.outcome_age, 3.4)
+        elif self.state == "rewind" and self.rewind is not None:
+            self.rewind["age"] = self.rewind["dur"]
 
     def _move_body(self, b: int, t: float, P, V, v_new) -> Optional[str]:
         """Give body b velocity v_new at time t.  Returns "knocked" or
@@ -1009,20 +1129,29 @@ class PlayScene(Scene):
         eph.destroy(b)
 
     def _win(self, pred, kind):
-        score = level_score(self.U0, self.energy_spent)
+        base = level_score(self.U0, self.energy_spent)
+        style = self.style_total
         lv = self.level
+        mult, bonus = 1.0, 1.0
         if self.endless is None:
+            score = base + style
             new_best = self.app.save.record(lv, score)
             if self.level_index == 0:
                 self.app.save.complete_moon_tutorial()
         else:
-            # Later sectors are worth more: +15% a sector.
-            score = int(round(score * (1.0 + 0.15 * (self.sector.n - 1))))
+            # Tricks add on; the combo multiplies; later sectors are worth +15% each.
+            mult = self.endless.mult
+            bonus = 1.0 + 0.15 * (self.sector.n - 1)
+            score = int(round((base + style) * mult * bonus))
             self.endless.won(score)
             new_best = self.app.save.record_endless(self.endless.cleared, self.endless.total)
+        deb = getattr(self, "shatter_debris", None)
+        self._spawn_gems(score, deb.centre() if deb is not None and kind == "destroyed"
+                         else self.eph.positions(self.world_t)[self.T])
         name = BODIES[self.T].name.upper()
         hit = pred.kind == "hit"
         self.result = {"win": True, "score": score, "stars": stars_for(lv, score), "new_best": new_best,
+                       "base": base, "style": style, "mult": mult, "bonus": bonus,
                        "mass": pred.params.mass, "speed": pred.params.speed,
                        "v_imp": pred.v_imp if hit else 0.0, "direct": hit and pred.direct,
                        "flight": (pred.t_hit if hit else pred.t_play_end) - pred.params.t0,
@@ -1100,7 +1229,7 @@ class PlayScene(Scene):
                 # you learned from this shot applies directly.
                 self._restore_world()
                 self.state = "rewind"
-                self.rewind = {"from": self.world_t, "to": self.last_launch, "age": 0.0, "dur": 1.4}
+                self.rewind = {"from": self.world_t, "to": self.last_launch, "age": 0.0, "dur": 0.7}
                 self.banner = Banner("REWINDING", "Back to your launch moment - damage stays", DIM, 1.6)
                 self.view_overview()
 
@@ -1205,7 +1334,7 @@ class PlayScene(Scene):
                     btns = [Button("NEXT SECTOR", self._next_sector, "primary", hint="Enter"),
                             Button("END RUN", lambda: app.show_levels(), "ghost", hint="Esc")]
                 else:
-                    btns = [Button("NEW RUN", lambda: app.play_endless(), "primary", hint="Enter"),
+                    btns = [Button("NEW RUN", lambda: app.play_endless(), "primary", hint="R"),
                             Button("TARGETS", lambda: app.show_levels(), "ghost", hint="Esc")]
             else:
                 btns = [Button("RETRY", lambda: app.play(self.level_index), hint="R")]
@@ -1274,8 +1403,10 @@ class PlayScene(Scene):
                 if self.paused and ev.key == pygame.K_ESCAPE:
                     self.open_pause()
                 elif self.state == "result" and self.endless is not None:
-                    if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                        self._next_sector() if self.result["win"] else app.play_endless()
+                    if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE) and self.result["win"]:
+                        self._next_sector()
+                    elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE, pygame.K_r):
+                        app.play_endless()
                     elif ev.key == pygame.K_ESCAPE:
                         app.show_levels()
                 elif self.state == "result":
@@ -1315,6 +1446,9 @@ class PlayScene(Scene):
             and (self.card.collidepoint(pos)
                 or (self.state == "aim" and self.bottom.collidepoint(pos)))):
             return
+        if ev.type == pygame.MOUSEBUTTONDOWN and self.state in ("outcome", "rewind"):
+            self._skip_wait()
+            return
         self._map_mouse(ev)
 
     def _key(self, ev):
@@ -1338,6 +1472,9 @@ class PlayScene(Scene):
         elif self.state in ("flight", "knockout"):
             if k in (pygame.K_s, pygame.K_RETURN, pygame.K_KP_ENTER):
                 self.skip_flight()
+        elif self.state in ("outcome", "rewind"):
+            if k in (pygame.K_SPACE, pygame.K_s, pygame.K_RETURN, pygame.K_KP_ENTER):
+                self._skip_wait()
         elif self.state == "aim":
             if k in (pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER):
                 self.fire()
@@ -1425,6 +1562,7 @@ class PlayScene(Scene):
     def update(self, dt):
         if self.help_open:
             return
+        self._juice_update(dt)
         if self.hitstop > 0:                    # freeze-frame: the world holds, the camera still rattles
             self.hitstop -= dt
             self.cam.update_shake(dt)
@@ -1492,6 +1630,45 @@ class PlayScene(Scene):
         for r in self.runaways:
             r.advance_to(self.world_t)
 
+    def _juice_update(self, dt):
+        """Real-time (never frozen) bits: particles, counters, the integrity
+        ghost and the combo's pulse."""
+        for f in self.ui_fx:
+            f.update(dt)
+        self.ui_fx = [f for f in self.ui_fx if not f.done]
+        for c in self.callouts:
+            c["age"] += dt
+        self.callouts = [c for c in self.callouts if c["age"] < 1.5]
+        self.score_kick = max(0.0, self.score_kick - dt * 4)
+        self.combo_kick = max(0.0, self.combo_kick - dt * 2.5)
+        if self.state != "flight":
+            self.brace = max(0.0, self.brace - dt * 3.0)
+        if self.state == "result":
+            self.result_age += dt
+        if self.score_shown < self.score_goal and not any(isinstance(f, ScoreGem) for f in self.ui_fx):
+            self.score_shown = self.score_goal
+        # Integrity: chunks break off the bar, a white ghost drains behind it.
+        eph, T = self.eph, self.T
+        hp = float(eph.hp[T]) if eph.alive[T] else 0.0
+        if hp < self.hp_seen - 1e-6:
+            bar = self._card_bar
+            if bar is not None:
+                lost = pygame.Rect(bar.x + int(bar.w * hp), bar.y, max(2, int(bar.w * (self.hp_seen - hp))), bar.h)
+                self.ui_fx.append(BarChunks(lost, lerp_color(BAD, GOOD, self.hp_seen), seed=self.shots_fired))
+            self.hp_hold = 0.5
+        self.hp_seen = hp
+        if self.hp_ghost > hp:
+            if self.hp_hold > 0:
+                self.hp_hold -= dt
+            else:
+                self.hp_ghost = max(hp, self.hp_ghost - 0.8 * dt)
+        else:
+            self.hp_ghost = hp
+        if self.endless is not None:
+            c = self.endless.combo
+            vol = 0.0 if c == 0 or self.state == "result" else min(0.55, 0.12 + 0.07 * c)
+            self.app.sounds.loop("pulse", vol * (1.0 - 0.85 * self.brace))
+
     def _aim_update(self, dt):
         if self.focus is None:               # no shortcuts while typing
             keys = pygame.key.get_pressed()
@@ -1553,6 +1730,13 @@ class PlayScene(Scene):
         if self.banner is not None:
             self.banner.draw(surf, ui, (self.cam.rect.centerx, self.cam.rect.y + ui.px(90)))
         surf.set_clip(clip)
+        if self.brace > 0.01:
+            ui.veil(surf, (0, 0, 0, int(110 * self.brace)))
+        self._draw_callouts(surf)
+        if self.endless is not None and self.state != "result":
+            m = pygame.Rect(0, 0, ui.px(170), ui.px(24))
+            m.midtop = (self.cam.rect.centerx, self.cam.rect.y + ui.px(12))
+            draw_combo_meter(surf, ui, m, self.endless.combo, self.endless.mult, time.monotonic(), self.combo_kick)
         if self.flash > 0.02:
             ui.veil(surf, (255, 240, 220, 200 * self.flash ** 2))
         self._draw_simple_hud(surf)
@@ -1571,6 +1755,8 @@ class PlayScene(Scene):
             surf.blit(img, r)
         if self.state == "result" and self.result is not None:
             self._draw_result(surf)
+        for f in self.ui_fx:
+            f.draw(surf, ui)
         if self.paused:
             self._draw_pause(surf)
 
@@ -1683,9 +1869,13 @@ class PlayScene(Scene):
                 lines.append((f"{OBSTACLE_INFO[kind][0]}: {OBSTACLE_SHORT[kind]}", OBSTACLE_COLORS[kind]))
         elif self.state == "flight":
             lines = [("Hold Space to speed up, S to skip.", FAINT)]
+            if self.trick_chain:
+                lines.insert(0, (f"{self.trick_chain} trick{'s' if self.trick_chain != 1 else ''}:  "
+                                 f"+{self.trick_points:,}  (scores if it hits)", GOLD))
         else:
             lines = []
-        y_text = card.y + ui.px(78)
+        show_score = self.endless is not None or self.score_goal > 0
+        y_text = card.y + ui.px(78) + (ui.px(26) if show_score else 0)
         card.h = (y_text - card.y) + len(lines) * ui.px(17) + ui.px(10)
         ui.panel(surf, card, PANEL, 225)
         # Target and shots left.
@@ -1710,11 +1900,31 @@ class PlayScene(Scene):
         y += ui.px(32)
         hp = eph.hp[T] if eph.alive[T] else 0.0
         bar = pygame.Rect(x, y + ui.px(4), right - x - ui.px(44), ui.px(8))
+        self._card_bar = bar
         pygame.draw.rect(surf, (36, 44, 74), bar, border_radius=ui.px(4))
+        if self.hp_ghost > hp + 1e-4:
+            ghost = bar.copy()
+            ghost.w = max(1, int(bar.w * self.hp_ghost))
+            pygame.draw.rect(surf, (240, 236, 230), ghost, border_radius=ui.px(4))
         fill = bar.copy()
         fill.w = max(1, int(bar.w * hp))
         pygame.draw.rect(surf, lerp_color(BAD, GOOD, hp), fill, border_radius=ui.px(4))
         ui.blit(surf, self._pct(hp), (right, y), "small", TEXT, True, "topright")
+        if show_score:
+            # The live score: gems fly into it, it bumps as each one lands.
+            y += ui.px(26)
+            if self.sector is not None:
+                ui.blit(surf, f"SECTOR {self.sector.n}", (x, y + ui.px(2)), "small", DIM, True)
+            label = "run " if self.endless is not None else "score "
+            img = ui.text(f"{label}{self.score_shown:,.0f}", "h2", GOLD, True)
+            if self.score_kick > 0.05:
+                k = 1 + 0.3 * self.score_kick
+                img = pygame.transform.smoothscale(img, (int(img.get_width() * k), int(img.get_height() * k)))
+            rect = img.get_rect(midright=(right, y + ui.px(10)))
+            if self.score_kick > 0.05:
+                blit_glow(surf, rect.center, ui.px(40), lerp_color((0, 0, 0), GOLD, 0.4 * self.score_kick))
+            surf.blit(img, rect)
+            self._score_pos = rect.center
 
         # Your shot.
        
@@ -1857,6 +2067,10 @@ class PlayScene(Scene):
                     bw, bh = ui.px(64), ui.px(6)
                     bar = pygame.Rect(int(c[0] - bw / 2), int(c[1] - rr2 - ui.px(16)), bw, bh)
                     pygame.draw.rect(surf, (40, 30, 40), bar, border_radius=ui.px(3))
+                    if self.hp_ghost > eph.hp[T] + 1e-4:
+                        ghost = bar.copy()
+                        ghost.w = max(1, int(bw * self.hp_ghost))
+                        pygame.draw.rect(surf, (240, 236, 230), ghost, border_radius=ui.px(3))
                     fill = bar.copy()
                     fill.w = max(1, int(bw * eph.hp[T]))
                     pygame.draw.rect(surf, lerp_color(BAD, GOOD, eph.hp[T]), fill, border_radius=ui.px(3))
@@ -2053,8 +2267,14 @@ class PlayScene(Scene):
         ui.blit(surf, f"day {days:,.0f} of the mission", (bar.centerx, bar.centery + ui.px(12)), "tiny", DIM,
                 anchor="center")
         x = r.w - ui.px(16)
-        if self.endless is not None:
-            img = ui.text(f"run {self.endless.total:,} pts", "small", GOLD)
+        if self.endless is not None or self.score_goal > 0:
+            txt = (f"run {self.score_shown:,.0f} pts" if self.endless is not None
+                   else f"score {self.score_shown:,.0f}")
+            img = ui.text(txt, "body" if self.score_kick > 0.05 else "small", GOLD, True)
+            if self.score_kick > 0.05:
+                k = 1 + 0.25 * self.score_kick
+                img = pygame.transform.smoothscale(img, (int(img.get_width() * k), int(img.get_height() * k)))
+            self._score_pos = (x - img.get_width() // 2, bar.centery)
         else:
             best = self.app.save.best.get(BODIES[self.T].name, 0)
             img = ui.text(f"best {best:,}" if best else "no best yet", "small", GOLD if best else FAINT)
@@ -2269,12 +2489,14 @@ class PlayScene(Scene):
             y += ui.px(26)
             draw_stars(surf, ui, (box.centerx, y + ui.px(14)), res["stars"], 15)
             y += ui.px(40)
-            ui.blit(surf, f"{res['score']:,} points", (box.centerx, y), "big", TEXT, True, "midtop")
+            ui.blit(surf, f"{self._count_up(res['score']):,} points", (box.centerx, y), "big", TEXT, True, "midtop")
             y += ui.px(52)
             if res["new_best"]:
                 ui.blit(surf, "NEW BEST", (box.centerx, y - ui.px(8)), "small", GOOD, True, "midtop")
                 y += ui.px(14)
-            rows = [("Shots used", f"{res['shot']} of {SHOTS_PER_LEVEL}"),
+            rows = [("Base (lightness of your shots)", f"{res['base']:,}"),
+                    ("Trick bonus", f"+{res['style']:,}"),
+                    ("Shots used", f"{res['shot']} of {SHOTS_PER_LEVEL}"),
                     (f"Winning shot, from {res['site']}", f"{fmt_mass(res['mass'])} at {fmt_speed(res['speed'])}"),
                     ("Energy you spent (all shots)", fmt_energy(res["energy"])),
                     (f"{BODIES[self.T].name} could take", fmt_energy(self.U0)),
@@ -2282,9 +2504,11 @@ class PlayScene(Scene):
             if res["kind"] == "destroyed" and res["v_imp"] > 0:
                 rows.append(("Final blow", ("dead-on" if res["direct"] else "graze") +
                              f" at {fmt_speed(res['v_imp'])}"))
-            for a, b in rows:
+            for k, (a, b) in enumerate(rows):
+                if self._reveal(k) is None:
+                    break
                 ui.blit(surf, a, (box.x + ui.px(32), y), "small", DIM)
-                ui.blit(surf, b, (box.right - ui.px(32), y), "small", TEXT, anchor="topright")
+                ui.blit(surf, b, (box.right - ui.px(32), y), "small", GOLD if k == 1 else TEXT, anchor="topright")
                 y += ui.px(19)
             lv = self.level
             nxt = lv.stars[0] if res["stars"] < 2 else lv.stars[1] if res["stars"] < 3 else None
@@ -2316,19 +2540,35 @@ class PlayScene(Scene):
             y += ui.px(26)
             draw_stars(surf, ui, (box.centerx, y + ui.px(14)), res["stars"], 15)
             y += ui.px(40)
-            ui.blit(surf, f"+{res['score']:,} points", (box.centerx, y), "big", TEXT, True, "midtop")
+            ui.blit(surf, f"+{self._count_up(res['score']):,} points", (box.centerx, y), "big", TEXT, True, "midtop")
             y += ui.px(52)
-            rows = [("Run total", f"{run.total:,} pts"),
-                    ("Sectors cleared", f"{run.cleared}"),
-                    ("Shots used", f"{res['shot']} of {SHOTS_PER_LEVEL}"),
-                    (f"Winning shot, from {res['site']}", f"{fmt_mass(res['mass'])} at {fmt_speed(res['speed'])}"),
-                    ("Sector bonus", f"+{15 * (self.sector.n - 1)}%")]
+            rows = [("Base (lightness of your shots)", f"{res['base']:,}"),
+                    ("Trick bonus", f"+{res['style']:,}"),
+                    ("COMBO", f"x{res['mult']:g}"),
+                    ("Sector bonus", f"+{15 * (self.sector.n - 1)}%"),
+                    ("Run total", f"{run.total:,} pts"),
+                    ("Sectors cleared", f"{run.cleared}")]
             nxt = run.ready(run.n + 1)
             foot = ("Next sector charted. Ready when you are." if nxt is not None
                     else "Charting the next sector...")
         else:
             ui.blit(surf, "RUN OVER", (box.centerx, y), "h1", BAD, True, "midtop")
-            y += ui.px(50)
+            y += ui.px(44)
+            prev = (run.best_before or {}).get("sectors", 0)
+            if run.cleared > prev:
+                hook, hc = "NEW BEST RUN!", GOOD
+            elif prev and run.cleared == prev:
+                hook, hc = "TIED YOUR BEST - ONE MORE BEATS IT", GOLD
+            elif prev and run.cleared == prev - 1:
+                hook, hc = "ONE AWAY FROM YOUR BEST!", GOLD
+            elif prev:
+                hook, hc = f"{prev - run.cleared} sectors short of your best", DIM
+            else:
+                hook, hc = "", DIM
+            if hook:
+                pulse = 0.75 + 0.25 * math.sin(self.result_age * 5)
+                ui.blit(surf, hook, (box.centerx, y - ui.px(4)), "h2", lerp_color(BG, hc, pulse), True, "midtop")
+            y += ui.px(26)
             ui.blit(surf, f"{run.cleared} sector{'s' if run.cleared != 1 else ''} cleared", (box.centerx, y),
                     "big", TEXT, True, "midtop")
             y += ui.px(52)
@@ -2337,15 +2577,75 @@ class PlayScene(Scene):
                     (f"{BODIES[self.T].name} survived with", self._pct(hp))]
             eb = self.app.save.endless_best
             rows.append(("Best run", f"{eb['sectors']} sectors, {eb['score']:,} pts"))
-            foot = "Every run charts new sectors. Look for slingshots round the dark stars."
-        if res.get("new_best"):
+            rows.append(("Best combo this run", f"x{1 + min(7, run.best_combo)}"))
+            foot = "Press R for a new run. Look for slingshots round the dark stars."
+        if res.get("new_best") and res["win"]:
             ui.blit(surf, "NEW BEST RUN", (box.centerx, y - ui.px(8)), "small", GOOD, True, "midtop")
             y += ui.px(16)
-        for a, b in rows:
+        for k, (a, b) in enumerate(rows):
+            slam = res["win"] and a == "COMBO"
+            shown = self._reveal(k, "slam" if slam and res["mult"] > 1 else "tick")
+            if shown is None:
+                break
+            if slam:
+                col = combo_color(int(res["mult"]) - 1)
+                img = ui.text(b, "h1", col, True)
+                pop = 1.0 + 1.2 * max(0.0, 1.0 - shown)            # slams down from big
+                if pop > 1.01:
+                    img = pygame.transform.smoothscale(img, (int(img.get_width() * pop), int(img.get_height() * pop)))
+                ui.blit(surf, "Combo", (box.x + ui.px(32), y), "small", DIM)
+                surf.blit(img, img.get_rect(midright=(box.right - ui.px(32), y + ui.px(8))))
+                y += ui.px(26)
+                continue
             ui.blit(surf, a, (box.x + ui.px(32), y), "small", DIM)
             ui.blit(surf, b, (box.right - ui.px(32), y), "small", TEXT, anchor="topright")
             y += ui.px(19)
         ui.blit(surf, foot, (box.centerx, y + ui.px(6)), "tiny", FAINT, anchor="midtop")
+
+    def _draw_callouts(self, surf):
+        """The trick chain, stacked in the middle: the newest pops in big at
+        the bottom and pushes the older ones up as they fade."""
+        ui = self.app.ui
+        base_y = self.cam.rect.y + int(self.cam.rect.h * 0.30)
+        cx = self.cam.rect.centerx
+        n = len(self.callouts)
+        for i, c in enumerate(self.callouts):
+            up = n - 1 - i                                   # 0 = newest
+            a = min(1.0, c["age"] / 0.08, (1.5 - c["age"]) / 0.4)
+            if a <= 0:
+                continue
+            size = "big" if up == 0 else "h1"
+            img = ui.text(c["text"], size, lerp_color(BG, c["col"], a), True)
+            pop = 1.0 + (0.7 + 0.1 * min(c["k"], 4)) * max(0.0, 1.0 - c["age"] / 0.16)
+            if pop > 1.01:
+                img = pygame.transform.smoothscale(img, (int(img.get_width() * pop), int(img.get_height() * pop)))
+            y = base_y - up * ui.px(44)
+            rect = img.get_rect(center=(cx, y))
+            if up == 0:
+                blit_glow(surf, rect.center, max(ui.px(30), rect.w // 2),
+                          lerp_color((0, 0, 0), c["col"], 0.35 * a))
+            surf.blit(img, rect)
+            if up == 0:
+                ui.blit(surf, f"+{c['pts']}", (cx, rect.bottom + ui.px(2)), "h2", lerp_color(BG, GOLD, a), True,
+                        "midtop")
+
+    def _reveal(self, k: int, sound: str = "tick") -> Optional[float]:
+        """Result rows appear one by one (with a tick each).  None: not yet;
+        else 0..1 how far it has settled."""
+        t = self.result_age - (0.35 + 0.22 * k)
+        if t < 0:
+            return None
+        if k not in self._revealed:
+            self._revealed.add(k)
+            self.app.sounds.play(f"tick{min(15, 3 * k)}" if sound == "tick" else sound)
+            if sound == "slam":
+                self.cam.shake = max(self.cam.shake, self.app.ui.px(10))
+                self.flash = max(self.flash, 0.25)
+        return min(1.0, t / 0.18)
+
+    def _count_up(self, value: int) -> int:
+        f = min(1.0, max(0.0, (self.result_age - 0.15) / 1.1))
+        return int(round(value * (1 - (1 - f) ** 3)))
 
     def _draw_help_overlay(self, surf):
         ui = self.app.ui

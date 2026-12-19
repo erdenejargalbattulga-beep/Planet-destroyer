@@ -57,6 +57,7 @@ class App:
         self.scene: Scene = TitleScene(self)
 
     def goto(self, scene: Scene):
+        self.sounds.loop("", 0.0)               # the combo pulse belongs to one play screen
         self.scene = scene
 
     # Screens ask the App to switch screens, so they never import each other.

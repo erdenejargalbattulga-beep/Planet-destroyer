@@ -574,6 +574,19 @@ class ObstacleField:
         return P[self.target][None, :] + np.stack([L[:, 0] * ux - L[:, 1] * uy,
                                                    L[:, 0] * uy + L[:, 1] * ux], axis=1)
 
+    def positions_many(self, P_all, ts) -> np.ndarray:
+        """World positions at many times: P_all (n, N_BODIES, 2) -> (n, m, 2)."""
+        ts = np.asarray(ts, dtype=float)
+        rel = P_all[:, self.target] - P_all[:, self.parent]
+        nrm = np.hypot(rel[:, 0], rel[:, 1])
+        nrm[nrm == 0] = 1.0
+        ux, uy = (rel[:, 0] / nrm)[:, None], (rel[:, 1] / nrm)[:, None]
+        ang = self.phase[None] + self.omega[None] * (ts[:, None] - self.t0)
+        lx = self.cx[None] + self.rad[None] * np.cos(ang)
+        ly = self.cy[None] + self.rad[None] * np.sin(ang)
+        base = P_all[:, self.target]
+        return np.stack([base[:, 0, None] + lx * ux - ly * uy, base[:, 1, None] + lx * uy + ly * ux], axis=-1)
+
     def speeds(self) -> np.ndarray:
         """How fast each one moves in the target's frame [m/s]."""
         return np.abs(self.omega) * self.rad

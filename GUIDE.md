@@ -135,6 +135,37 @@ solar system every time. Each sector adds **obstacles** that pull or push the
 
 ---
 
+## Juice: tricks, combo, payoff
+
+- **Trick shots** (`style.py`): `find_tricks` reads the finished Prediction's
+  path and returns what the shot did along the way, each with a time, a place
+  and points. It looks for SLINGSHOT and HAIRPIN (bent round a dark star),
+  CLOSE CALL (passed near a core), SENTINEL DODGE, THREAD THE NEEDLE (between
+  the twins), MINEFIELD RUN, BANK SHOT (off a repulsor, then a hit), planet
+  ASSIST, and DIRECT HIT or BULLSEYE.
+  The trajectory is computed before it is shown, so `_pop_trick` calls each
+  one out right as the shot gets there. Every trick in a chain rings a note
+  higher and stacks up the middle of the screen. Tricks only score
+  (`_bank_tricks`) if that shot hits the target. A one-shot clear adds 250.
+- **Combo** (endless only, `EndlessRun.combo`): a hit with tricks adds +1, and
+  a one-shot clear adds +1 more. Any shot that misses the target resets it.
+  The multiplier is x(1 + combo), up to x8. Sector score is
+  (base + tricks) x combo x sector bonus. The `pulse` loop gets louder as the
+  combo climbs.
+- **Payoff:** in the last moments before a hit, playback slows to 0.3x and the
+  screen darkens (`brace`), then the impact slams. Score gems (`ScoreGem`)
+  fly from the broken planet into the score on the card. The integrity bar
+  sheds chunks (`BarChunks`) and drains a white ghost behind it. Result rows
+  reveal one by one, the total counts up, and the combo row slams in.
+- **Fast retries:** any key or click skips the replay of a miss, the rewind
+  takes 0.7 s, and R or Space starts a new endless run. The run-over screen
+  says how close you came to your best.
+- **Sounds** are synthesized in `sounds.py` like the rest: `chime0-11`
+  (a rising pentatonic scale), `tick0-15`, `crack`, `slam`, `whoosh`, `gem`,
+  and the looping `pulse`.
+
+---
+
 ## File by file
 
 ### `main.py`: the front door

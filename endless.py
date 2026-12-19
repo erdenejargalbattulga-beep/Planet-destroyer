@@ -256,6 +256,9 @@ class EndlessRun:
         self.cleared = 0                # sectors broken so far
         self.total = 0                  # points so far
         self.scores: List[int] = []
+        self.combo = 0                  # tricky hits / one-shot clears in a row; a miss resets it
+        self.best_combo = 0
+        self.best_before: Optional[dict] = None     # the saved best when this run began
         self._sectors: dict = {}
         self._threads: dict = {}
         self._lock = threading.Lock()
@@ -285,6 +288,11 @@ class EndlessRun:
     @property
     def current(self) -> Optional[Sector]:
         return self.ready(self.n)
+
+    @property
+    def mult(self) -> float:
+        """Score multiplier from the combo: x1, x2, x3 ... up to x8."""
+        return float(1 + min(7, self.combo))
 
     def won(self, score: int) -> None:
         """Sector n broken: bank the points (call once per sector)."""
