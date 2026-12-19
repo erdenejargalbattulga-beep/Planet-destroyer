@@ -19,6 +19,13 @@ SAVE_DIR = os.path.join(os.path.expanduser("~"), ".planet_breaker")
 SAVE_FILE = os.path.join(SAVE_DIR, "save.json")
 
 
+def _clean_endless(raw) -> Dict[str, int]:
+    try:
+        return {"sectors": max(0, int(raw.get("sectors", 0))), "score": max(0, int(raw.get("score", 0)))}
+    except Exception:
+        return {"sectors": 0, "score": 0}
+
+
 class SaveData:
     def __init__(self):
         self.profiles = []
@@ -100,7 +107,8 @@ class SaveData:
                         ),
                         "last_level_index": int(
                             item.get("last_level_index", 0)
-                        )
+                        ),
+                        "endless_best": _clean_endless(item.get("endless_best"))
                     }
 
                     self.profiles.append(profile)
@@ -180,7 +188,8 @@ class SaveData:
             "name": name,
             "best": {},
             "moon_tutorial_completed": False,
-            "last_level_index": 0
+            "last_level_index": 0,
+            "endless_best": _clean_endless(None)
         }
 
         self.profiles.append(profile)
@@ -215,6 +224,26 @@ class SaveData:
             self.save()
             return True
 
+        return False
+
+    @property
+    def endless_best(self) -> Dict[str, int]:
+        """Best endless run: sectors cleared, and its points."""
+        profile = self.active_profile
+        if profile is None:
+            return _clean_endless(None)
+        return profile.setdefault("endless_best", _clean_endless(None))
+
+    def record_endless(self, sectors: int, score: int) -> bool:
+        """Keep the best run (more sectors wins; points break ties)."""
+        profile = self.active_profile
+        if profile is None:
+            return False
+        best = self.endless_best
+        if (sectors, score) > (best["sectors"], best["score"]):
+            profile["endless_best"] = {"sectors": int(sectors), "score": int(score)}
+            self.save()
+            return True
         return False
 
     def complete_moon_tutorial(self):

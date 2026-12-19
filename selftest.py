@@ -21,10 +21,14 @@ from physics import (
     GRAZE_MIN,
     JUPITER,
     MARS,
+    MIN_SHOT_DAMAGE,
     MOON,
+    Obstacle,
+    ObstacleField,
     Planner,
     Prediction,
     SUN,
+    ShotCalibrator,
     ShotParams,
     YEAR,
     hitbox_radius,
@@ -247,6 +251,55 @@ def run_selftest() -> int:
     back = float(np.max(np.hypot(*(deb.r - start).T)))
     check("Debris crashes into planets, rewinds back", crashed == len(deb.r) and deb.live.all()
           and back < e8.radius[MARS], f"{crashed}/{len(deb.r)} crashed; rewind error {back / 1e3:.0f} km")
+
+    # FIRE auto-sizes a feather-light hit so it still does >= 5% damage, and
+    # leaves a heavy enough shot alone.
+    e9 = Ephemeris()
+    pl = Planner(e9, MOON, ShotParams(EPOCH_T, 0.0, 12.0e3, 1e12), 30 * DAY, (1e10, 1e28), set_mass=False)
+    while not pl.advance(1.0):
+        pass
+    if pl.success and pl.prediction.kind == "hit":
+        cal = ShotCalibrator(e9, MOON, pl.prediction, 30 * DAY, (1e10, 1e28))
+        while not cal.advance(1.0):
+            pass
+        q = cal.prediction
+        again = ShotCalibrator(e9, MOON, q, 30 * DAY, (1e10, 1e28))
+        check("FIRE calibrates mass to >= 5% damage", q.kind == "hit" and q.damage >= MIN_SHOT_DAMAGE
+              and again.done and not again.changed,
+              f"{pl.prediction.params.mass:.2g} kg ({pl.prediction.damage:.1e}) -> "
+              f"{q.params.mass:.3g} kg ({q.damage:.1%}, {q.zone})")
+    else:
+        check("FIRE calibrates mass to >= 5% damage", False, "no Moon hit found to calibrate")
+
+    # Endless obstacles: a dark star pulls the shot, a repulsor pushes it, a
+    # core swallows it - and the planets never feel any of them.
+    def obstacle_run(ob, offset_y, lead=6.0):
+        e = Ephemeris()
+        H = hitbox_radius(e.radius[MARS], MARS)
+        e.obstacles = ObstacleField(MARS, [ob(H)], EPOCH_T)
+        P, V = e.state(EPOCH_T)
+        O = e.obstacles.positions(P, EPOCH_T)[0]
+        u = (P[MARS] - P[SUN]) / np.hypot(*(P[MARS] - P[SUN]))
+        side = np.array([-u[1], u[0]])
+        start = O - lead * H * side + offset_y * H * u
+        fl = Flight(e, EPOCH_T, [start], [V[MARS] + 20e3 * side], 1e6, EPOCH_T + 12 * H / 20e3, MARS)
+        while not fl.advance(1.0):
+            pass
+        bend = float((fl.v[0] - V[MARS]) @ u) if fl.end_reason[0] != 4 else 0.0
+        P1 = e.positions(EPOCH_T + 5 * DAY)
+        return fl, bend, float(np.max(np.abs(P1 - Ephemeris().positions(EPOCH_T + 5 * DAY))))
+    gm = lambda H: 0.1 * H * 20e3 ** 2          # a gentle ~10 degree bend
+    # (obstacle 3 hitboxes sunward of Mars; shots cross on its far side from Mars).
+    # The Sun bends the shot too: measure against the same shot with gm = 0.
+    _, bend_0, _ = obstacle_run(lambda H: Obstacle("well", -3 * H, 0, 0.0), -1.2)
+    f_w, bend_w, moved_w = obstacle_run(lambda H: Obstacle("well", -3 * H, 0, gm(H), core=0.2 * H), -1.2)
+    f_r, bend_r, moved_r = obstacle_run(lambda H: Obstacle("repulsor", -3 * H, 0, -gm(H), soft=0.5 * H), -1.2)
+    bend_w, bend_r = bend_w - bend_0, bend_r - bend_0
+    f_s, _, _ = obstacle_run(lambda H: Obstacle("well", -3 * H, 0, gm(H), core=0.2 * H), 0.0, lead=1.0)
+    check("Obstacles bend the shot, not the planets",
+          bend_w > 1e3 and bend_r < -1e3 and f_s.end_reason[0] == 4 and moved_w == 0 and moved_r == 0,
+          f"dark star {bend_w / 1e3:+.1f} km/s, repulsor {bend_r / 1e3:+.1f} km/s, "
+          f"head-on: {'swallowed' if f_s.end_reason[0] == 4 else 'missed the core'}")
 
     check("Score: lighter and slower = more",
           shot_score(1e30, 1e20, 20e3) > shot_score(1e30, 1e21, 20e3) > shot_score(1e30, 1e21, 40e3))

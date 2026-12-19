@@ -922,11 +922,13 @@ class LevelSelectScene(Scene):
         self.cards = []
         self.hover = -1
         self.back = Button("BACK", lambda: app.show_title(), "ghost", hint="Esc")
+        self.endless = Button("ENDLESS MODE", lambda: app.play_endless(), "primary", hint="E")
         self.layout()
 
     def layout(self):
         ui = self.app.ui
         r = self.app.screen.get_rect()
+        self.endless.rect = pygame.Rect(r.right - ui.px(244), ui.px(24), ui.px(220), ui.px(44))
         cols, gap, ch = 3, ui.px(18), ui.px(170)
         cw = min(ui.px(330), (r.w - ui.px(120)) // cols)
         x0 = r.centerx - (cols * cw + (cols - 1) * gap) // 2
@@ -936,7 +938,7 @@ class LevelSelectScene(Scene):
         self.back.rect = pygame.Rect(ui.px(24), ui.px(24), ui.px(120), ui.px(40))
 
     def handle(self, ev):
-        if self.back.handle(ev, self.app):
+        if self.back.handle(ev, self.app) or self.endless.handle(ev, self.app):
             return
         if ev.type == pygame.MOUSEMOTION:
             self.hover = next((i for rect, i in self.cards if rect.collidepoint(ev.pos)), -1)
@@ -951,6 +953,9 @@ class LevelSelectScene(Scene):
                 self.app.show_title()
             elif pygame.K_1 <= ev.key <= pygame.K_9:
                 self.app.play(ev.key - pygame.K_1)
+            elif ev.key == pygame.K_e:
+                self.app.sounds.play("click")
+                self.app.play_endless()
 
     def update(self, dt):
         self.bg.update(dt)
@@ -991,3 +996,9 @@ class LevelSelectScene(Scene):
                     (rect.right - ui.px(16), rect.bottom - ui.px(24)), "small",
                     GOLD if best else FAINT, anchor="midright")
         self.back.draw(surf, ui)
+        self.endless.draw(surf, ui)
+        eb = self.app.save.endless_best
+        er = self.endless.rect
+        ui.blit(surf, (f"best run: {eb['sectors']} sector{'s' if eb['sectors'] != 1 else ''}, {eb['score']:,} pts"
+                       if eb["sectors"] else "Obstacles that bend only your shot. How far can you go?"),
+                (er.right, er.bottom + ui.px(8)), "tiny", GOLD if eb["sectors"] else DIM, anchor="topright")

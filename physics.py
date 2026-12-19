@@ -115,6 +115,8 @@ KNOCKOUT_DA = 0.20              # orbit size changed by more than 20%: knocked o
 KNOCKOUT_E = 0.5                # ...or eccentricity pushed above 0.5, or unbound
 GRAZE_MIN, GRAZE_MAX = 0.2, 0.8   # a hit in the outer hitbox deals this share of its energy:
                                   # GRAZE_MAX next to the bullseye, GRAZE_MIN at the edge
+MIN_SHOT_DAMAGE = 0.05          # FIRE auto-sizes the shot so a hit on the target deals
+                                # at least this share of its binding energy
 
 
 # Size of each body's orbit (around the Sun; the Moon's around Earth) [m]:
@@ -180,19 +182,42 @@ def collision_energy(m: float, M: float, v_rel: float) -> float:
     return 0.5 * (m * M / (m + M)) * v_rel * v_rel
 
 
-def required_mass(M: float, R: float, v_rel: float, margin: float = 0.015) -> Optional[float]:
-    """Smallest shot mass whose collision energy beats U(M, R) at relative speed v.
+def mass_for_energy(M: float, energy: float, v_rel: float) -> Optional[float]:
+    """Shot mass whose collision energy with a body of mass M at relative
+    speed v is `energy`.
 
-    Solves 1/2 (m M/(m+M)) v^2 = U (1 + margin)  ->  m = k M / (M - k) with
-    k = 2 U (1 + margin) / v^2.  None if even an infinite mass would not do
-    (the arrival is too slow).
+    Solves 1/2 (m M/(m+M)) v^2 = E  ->  m = k M / (M - k) with k = 2 E / v^2.
+    None if even an infinite mass would not do (the arrival is too slow).
     """
     if v_rel <= 0:
         return None
-    k = 2.0 * binding_energy(M, R) * (1.0 + margin) / (v_rel * v_rel)
+    k = 2.0 * energy / (v_rel * v_rel)
     if k >= 0.999 * M:
         return None
     return k * M / (M - k)
+
+
+def required_mass(M: float, R: float, v_rel: float, margin: float = 0.015) -> Optional[float]:
+    """Smallest shot mass whose collision energy beats U(M, R) at relative speed v."""
+    return mass_for_energy(M, binding_energy(M, R) * (1.0 + margin), v_rel)
+
+
+def calibrated_mass(M: float, R: float, v_rel: float, damage: float,
+                    graze_factor: float = 1.0, margin: float = 0.08) -> Optional[float]:
+    """Shot mass that deals `damage` (a share of the body's binding energy)
+    when it arrives at v_rel.  A graze only deals graze_factor of its energy,
+    so it needs that much more.  None if no mass can do it at this speed."""
+    if damage > graze_factor:
+        return None
+    energy = damage * (1.0 + margin) * binding_energy(M, R) / max(graze_factor, 1e-6)
+    return mass_for_energy(M, energy, v_rel)
+
+
+def shot_damage(energy: float, U: float, zone: str, graze_factor: float) -> float:
+    """Share of a body's binding energy a hit takes off its integrity: all of
+    it dead-on or in the bullseye, graze_factor of it (capped) further out."""
+    dmg = energy / max(U, 1.0)
+    return dmg if zone in ("direct", "bullseye") else min(dmg, 1.0) * graze_factor
 
 
 # =============================================================================
@@ -478,6 +503,89 @@ STEP_ETA = 0.25             # a step may close at most this fraction of a gap
 ESCAPE_DISTANCE = 150 * AU
 
 
+# =============================================================================
+# Obstacles (endless mode): gravity that acts on the shot and nothing else
+# =============================================================================
+
+@dataclass(frozen=True)
+class Obstacle:
+    """A point of gravity that bends the shot but leaves the planets alone.
+
+    Its place is given in the TARGET's frame, which turns with the target:
+    x points from the target's parent (the Sun; Earth for the Moon) out
+    through the target, y along its orbit.  So "x < 0" is the side shots
+    from the inner solar system arrive from, wherever the target has moved.
+    An obstacle can circle a point of that frame (radius, omega).
+    """
+    kind: str                  # well | repulsor | sentinel | twin | mine
+    cx: float                  # centre in the target's frame [m]
+    cy: float
+    gm: float                  # G x mass [m^3/s^2]; negative pushes the shot away
+    core: float = 0.0          # a shot touching this radius is swallowed (0: none)
+    soft: float = 0.0          # softening length: the pull stays finite near the centre
+    radius: float = 0.0        # circles (cx, cy) at this radius ...
+    omega: float = 0.0         # ... at this angular speed [rad/s]
+    phase: float = 0.0
+
+
+OBSTACLE_INFO = {
+    "well": ("DARK STAR", "Pulls your shot in. Slingshot round it - touch the core and the shot is gone."),
+    "repulsor": ("REPULSOR", "Anti-gravity. Pushes your shot away: thread past it or use it to bounce."),
+    "sentinel": ("SENTINEL", "A dark star circling the target. Time your arrival."),
+    "twin": ("TWIN STARS", "Two dark stars whirling round each other. The gap between them moves."),
+    "mine": ("GRAVITY MINE", "Weak pull, deadly to touch. They come in fields."),
+}
+OBSTACLE_SHORT = {
+    "well": "pulls; its core swallows",
+    "repulsor": "pushes your shot away",
+    "sentinel": "dark star circling the target",
+    "twin": "two dark stars spinning",
+    "mine": "weak pull, deadly core",
+}
+
+
+class ObstacleField:
+    """All the obstacles of one endless sector, anchored to the target."""
+
+    def __init__(self, target: int, items: List[Obstacle], t0: float):
+        self.target = target
+        self.parent = max(0, BODIES[target].parent)
+        self.items = list(items)
+        self.t0 = float(t0)
+        a = lambda name: np.array([getattr(o, name) for o in self.items], dtype=float)
+        self.cx, self.cy, self.gm = a("cx"), a("cy"), a("gm")
+        self.core, self.soft2 = a("core"), a("soft") ** 2
+        self.rad, self.omega, self.phase = a("radius"), a("omega"), a("phase")
+        self.core2 = np.where(self.core > 0, self.core ** 2, -1.0)
+        self.has_core = bool((self.core > 0).any())
+        self.n = len(self.items)
+
+    def local(self, t: float) -> np.ndarray:
+        """Positions in the target's frame at time t, (n, 2)."""
+        ang = self.phase + self.omega * (t - self.t0)
+        return np.stack([self.cx + self.rad * np.cos(ang), self.cy + self.rad * np.sin(ang)], axis=1)
+
+    def positions(self, P, t: float) -> np.ndarray:
+        """World positions, given every body's position P at time t."""
+        rel = P[self.target] - P[self.parent]
+        n = math.hypot(float(rel[0]), float(rel[1])) or 1.0
+        ux, uy = rel[0] / n, rel[1] / n
+        L = self.local(t)
+        return P[self.target][None, :] + np.stack([L[:, 0] * ux - L[:, 1] * uy,
+                                                   L[:, 0] * uy + L[:, 1] * ux], axis=1)
+
+    def speeds(self) -> np.ndarray:
+        """How fast each one moves in the target's frame [m/s]."""
+        return np.abs(self.omega) * self.rad
+
+    def accel(self, O: np.ndarray, r: np.ndarray) -> np.ndarray:
+        """Pull of every obstacle (at O) on shots at r, (K, 2)."""
+        d = O[None, :, :] - r[:, None, :]
+        r2 = np.einsum("knj,knj->kn", d, d) + self.soft2[None]
+        w = self.gm / (r2 * np.sqrt(r2))
+        return np.einsum("kn,knj->kj", w, d)
+
+
 def station_velocity(pos) -> np.ndarray:
     """A launch station sits on a circular, prograde orbit around the Sun."""
     x, y = float(pos[0]), float(pos[1])
@@ -569,14 +677,18 @@ class Flight:
         self.dr = np.zeros((N_BODIES, 2))
         self.active = np.ones(K, dtype=bool)
         self.tab = eph.table()
+        obs = getattr(eph, "obstacles", None)
+        self.obs: Optional[ObstacleField] = obs if obs is not None and obs.n and alive[obs.target] else None
+        self.hit_obstacle = np.full(K, -1)            # which obstacle swallowed it
         self.P, self.V = self.tab.state(self.t)
-        self.acc = self._accel(self.P, self.r)
+        self.acc = self._accel(self.P, self.r, self.t)
         self.h = 20.0
         self.hit_body = np.full(K, -1)
         self.hit_t = np.full(K, np.nan)
         self.hit_pos = np.full((K, 2), np.nan)
         self.hit_vrel = np.full((K, 2), np.nan)       # shot velocity relative to the body
-        self.end_reason = np.zeros(K, dtype=int)      # 0 flying, 1 hit, 2 time up, 3 escaped
+        self.end_reason = np.zeros(K, dtype=int)      # 0 flying, 1 hit, 2 time up, 3 escaped,
+                                                      # 4 swallowed by an obstacle
         self.c_d = np.full(K, np.inf)                 # closest approach to target [m]
         self.c_t = np.full(K, np.nan)
         self.c_b = np.full(K, np.nan)                 # signed miss distance [m]
@@ -599,11 +711,14 @@ class Flight:
         span = self.t_end - self.t0
         return 1.0 if self.done or span <= 0 else min(1.0, (self.t - self.t0) / span)
 
-    def _accel(self, P, r):
+    def _accel(self, P, r, t):
         d = P[None, :, :] - r[:, None, :]
         r2 = np.einsum("knj,knj->kn", d, d)
         w = self.mu / (r2 * np.sqrt(r2))
-        return np.einsum("kn,knj->kj", w, d)
+        a = np.einsum("kn,knj->kj", w, d)
+        if self.obs is not None:
+            a = a + self.obs.accel(self.obs.positions(P, t), r)
+        return a
 
     def advance(self, budget: float) -> bool:
         deadline = time.perf_counter() + budget
@@ -638,6 +753,14 @@ class Flight:
         vrel = np.sqrt(np.einsum("knj,knj->kn", vr0, vr0))
         lim = np.where(closing & alive[None], STEP_ETA * dist / np.maximum(vrel, 1e-9), np.inf)
         h = min(self.h, self.t_end - t, float(lim.min()))
+        obs = self.obs
+        if obs is not None:
+            # Obstacles ride with the target: close them in steps too.
+            O0 = obs.positions(P0, t)
+            do0 = O0[None] - r[:, None]
+            dist_o = np.sqrt(np.einsum("knj,knj->kn", do0, do0) + obs.soft2[None])
+            v_o = np.hypot(*(V0[obs.target][None] - v).T)[:, None] + obs.speeds()[None]
+            h = min(h, float((STEP_ETA * dist_o / np.maximum(v_o, 1e-9)).min()))
         h = max(h, 1e-3)
 
         # ---- Dormand-Prince stages (second-order system r' = v, v' = a) ----
@@ -645,23 +768,23 @@ class Flight:
             kr1, kv1 = v, a1
             r2 = r + h * _A21 * kr1
             v2 = v + h * _A21 * kv1
-            kv2 = self._accel(eph.positions(t + _C2 * h), r2)
+            kv2 = self._accel(eph.positions(t + _C2 * h), r2, t + _C2 * h)
             r3 = r + h * (_A31 * kr1 + _A32 * v2)
             v3 = v + h * (_A31 * kv1 + _A32 * kv2)
-            kv3 = self._accel(eph.positions(t + _C3 * h), r3)
+            kv3 = self._accel(eph.positions(t + _C3 * h), r3, t + _C3 * h)
             r4 = r + h * (_A41 * kr1 + _A42 * v2 + _A43 * v3)
             v4 = v + h * (_A41 * kv1 + _A42 * kv2 + _A43 * kv3)
-            kv4 = self._accel(eph.positions(t + _C4 * h), r4)
+            kv4 = self._accel(eph.positions(t + _C4 * h), r4, t + _C4 * h)
             r5 = r + h * (_A51 * kr1 + _A52 * v2 + _A53 * v3 + _A54 * v4)
             v5 = v + h * (_A51 * kv1 + _A52 * kv2 + _A53 * kv3 + _A54 * kv4)
-            kv5 = self._accel(eph.positions(t + _C5 * h), r5)
+            kv5 = self._accel(eph.positions(t + _C5 * h), r5, t + _C5 * h)
             P1, V1 = eph.state(t + h)
             r6 = r + h * (_A61 * kr1 + _A62 * v2 + _A63 * v3 + _A64 * v4 + _A65 * v5)
             v6 = v + h * (_A61 * kv1 + _A62 * kv2 + _A63 * kv3 + _A64 * kv4 + _A65 * kv5)
-            kv6 = self._accel(P1, r6)
+            kv6 = self._accel(P1, r6, t + h)
             rn = r + h * (_B1 * kr1 + _B3 * v3 + _B4 * v4 + _B5 * v5 + _B6 * v6)
             vn = v + h * (_B1 * kv1 + _B3 * kv3 + _B4 * kv4 + _B5 * kv5 + _B6 * kv6)
-            kv7 = self._accel(P1, rn)
+            kv7 = self._accel(P1, rn, t + h)
             er = h * (_E1 * kr1 + _E3 * v3 + _E4 * v4 + _E5 * v5 + _E6 * v6 + _E7 * vn)
             ev = h * (_E1 * kv1 + _E3 * kv3 + _E4 * kv4 + _E5 * kv5 + _E6 * kv6 + _E7 * kv7)
             sr = 1.0 + self.rtol * np.maximum(np.hypot(*r.T), np.hypot(*rn.T))
@@ -687,6 +810,28 @@ class Flight:
         first = np.argmin(s_hit, axis=1)
         s_first = s_hit[np.arange(len(idx)), first]
         did_hit = np.isfinite(s_first)
+        # Swallowed by an obstacle's core before reaching anything else?
+        swallowed = np.zeros(len(idx), dtype=bool)
+        s_end = s_first
+        if obs is not None and obs.has_core:
+            O1 = obs.positions(P1, t + h)
+            dq0 = O0[None] - r[:, None]
+            sq = (O1[None] - rn[:, None]) - dq0
+            Aq = np.einsum("knj,knj->kn", sq, sq)
+            Bq = 2.0 * np.einsum("knj,knj->kn", dq0, sq)
+            Cq = np.einsum("knj,knj->kn", dq0, dq0) - obs.core2[None]
+            dq = Bq * Bq - 4.0 * Aq * Cq
+            with np.errstate(invalid="ignore", divide="ignore"):
+                sq_in = (-Bq - np.sqrt(np.maximum(dq, 0.0))) / (2.0 * Aq)
+            inside = (obs.core2[None] > 0) & (((dq >= 0) & (sq_in >= 0) & (sq_in <= 1) & (Aq > 0)) | (Cq <= 0))
+            s_q = np.where(inside, np.where(Cq <= 0, 0.0, sq_in), np.inf)
+            q_first = np.argmin(s_q, axis=1)
+            s_qf = s_q[np.arange(len(idx)), q_first]
+            swallowed = np.isfinite(s_qf) & (s_qf < s_first)
+            if swallowed.any():
+                did_hit = did_hit & ~swallowed
+                s_end = np.where(swallowed, s_qf, s_first)
+        stopped = did_hit | swallowed
 
         # ---- closest approach to the target ---------------------------------
         T = self.target
@@ -696,7 +841,7 @@ class Flight:
             with np.errstate(invalid="ignore", divide="ignore"):
                 s_c = np.where(aa > 0, -np.einsum("kj,kj->k", dT, sT) / aa, 0.0)
             s_c = np.clip(s_c, 0.0, 1.0)
-            s_c = np.where(did_hit, np.minimum(s_c, s_first), s_c)
+            s_c = np.where(stopped, np.minimum(s_c, s_end), s_c)
             p = -(dT + s_c[:, None] * sT)                        # shot relative to target
             q = (1 - s_c)[:, None] * (v - V0[T]) + s_c[:, None] * (vn - V1[T])
             dist_c = np.hypot(*p.T)
@@ -715,7 +860,7 @@ class Flight:
             gm = G * self.mass
             a0 = -gm * d0[0] / (np.hypot(*d0[0].T) ** 3)[:, None]
             a1 = -gm * d1[0] / (np.hypot(*d1[0].T) ** 3)[:, None]
-            frac = float(s_first[0]) if did_hit[0] else 1.0
+            frac = float(s_end[0]) if stopped[0] else 1.0
             dv = np.where(alive[:, None], 0.5 * h * frac * (a0 + a1), 0.0)
             self.dr += h * frac * (self.kick + 0.5 * dv)
             self.kick += dv
@@ -724,6 +869,15 @@ class Flight:
         self.r[idx] = rn
         self.v[idx] = vn
         self.acc[idx] = kv7
+        if swallowed.any():
+            k = np.flatnonzero(swallowed)
+            j = idx[k]
+            sw = s_end[k][:, None]
+            self.hit_obstacle[j] = q_first[k]
+            self.hit_t[j] = t + sw[:, 0] * h
+            self.hit_pos[j] = r[k] + sw * (rn[k] - r[k])
+            self.end_reason[j] = 4
+            self.active[j] = False
         if did_hit.any():
             k = np.flatnonzero(did_hit)
             j = idx[k]
@@ -756,7 +910,7 @@ class Flight:
                 self.c_b[jj] = np.where(hh >= 0, q, -q)
                 self.c_t[jj] = self.hit_t[jj]
                 self.c_pos[jj] = pT
-        gone = (np.hypot(*rn.T) > self.escape_r) & (np.einsum("kj,kj->k", rn, vn) > 0) & ~did_hit
+        gone = (np.hypot(*rn.T) > self.escape_r) & (np.einsum("kj,kj->k", rn, vn) > 0) & ~stopped
         if gone.any():
             self.end_reason[idx[gone]] = 3
             self.active[idx[gone]] = False
@@ -766,8 +920,8 @@ class Flight:
         if self.store:
             self.path_dr.append(self.dr.copy())
             self.path_kick.append(self.kick.copy())
-            if did_hit[0]:
-                s = float(s_first[0])
+            if stopped[0]:
+                s = float(s_end[0])
                 self.path_t.append(t + s * h)
                 self.path_r.append(r[0] + s * (rn[0] - r[0]))
                 self.path_v.append((1 - s) * v[0] + s * vn[0])
@@ -846,6 +1000,8 @@ class Prediction:
         self.t_closest = math.nan
         self.closest_pos = np.full(2, np.nan)
         self.t_play_end = params.t0
+        self.obstacle = -1                    # obstacle that swallowed it (kind "swallowed")
+        self.swallow_pos = np.full(2, np.nan)
         self.kick = np.zeros((N_BODIES, 2))
         self.dr = np.zeros((N_BODIES, 2))
         self._arrays = None
@@ -917,6 +1073,12 @@ class Prediction:
             self.t_play_end = self.t_hit
             return
         self.kind = "miss"
+        if f.end_reason[0] == 4:              # swallowed by an obstacle's core
+            self.kind = "swallowed"
+            self.obstacle = int(f.hit_obstacle[0])
+            self.t_play_end = float(f.hit_t[0])
+            self.swallow_pos = f.hit_pos[0].copy()
+            return
         if f.end_reason[0] == 3:              # left the region: is it unbound from the Sun?
             r, v = f.r[0], f.v[0]
             if 0.5 * float(v @ v) - G * (eph.mass[SUN] + self.params.mass) / float(np.hypot(*r)) > 0:
@@ -995,6 +1157,13 @@ class Prediction:
         if self.kind != "hit":
             return 0
         return shot_score(self.U, self.params.mass, self.params.speed)
+
+    @property
+    def damage(self) -> float:
+        """Share of the struck body's binding energy this shot takes off it."""
+        if self.kind not in ("hit", "other") or self.hit_body in (SUN, EARTH):
+            return 0.0
+        return shot_damage(self.energy, self.U, self.zone, self.graze_factor)
 
 
 class PreviewTrack:
@@ -1103,7 +1272,7 @@ class AimSolver:
 
     def _metrics(self, f: Flight):
         T = self.target
-        other = (f.hit_body >= 0) & (f.hit_body != T)
+        other = ((f.hit_body >= 0) & (f.hit_body != T)) | (f.end_reason == 4)
         valid = np.isfinite(f.c_b) & ~other & (f.c_d < self.threshold)
         return f.c_b, valid, f.hit_body == T, f.c_t, f.c_v
 
@@ -1400,6 +1569,143 @@ class Planner:
             self.params.mass = need
             self.mass_changed = True
             self._predict()
+        return self.done
+
+
+class ShotCalibrator:
+    """Sizes a shot the moment it is fired, so a hit on the target always
+    does real damage: at least MIN_SHOT_DAMAGE of its binding energy.
+
+    The bar is planet dependent: binding energy grows as M^2 / R, so the
+    Moon needs a pebble next to what Jupiter needs, and the arrival speed
+    (which the finished Prediction knows) sets the rest.  Only the mass is
+    ever RAISED - a shot that already hurts enough is left alone, and a
+    shot that misses outright stays a miss (aiming is your job).
+
+    A heavier slug flies a little differently (every body pulls it with
+    G (M + m)), so the new mass is checked with a fresh Prediction.  If the
+    extra weight bends it off the target, the aim is nudged by a fraction
+    of a degree around your own aim to put it back on.  Time-sliced: call
+    advance(seconds) until it returns True, then fire `prediction`.
+    """
+
+    MAX_ROUNDS = 6
+    REAIM_WIDTHS = (math.radians(0.25), math.radians(1.0))
+
+    def __init__(self, eph: Ephemeris, target: int, pred: Prediction, horizon: float,
+                 mass_range: Tuple[float, float], min_damage: float = MIN_SHOT_DAMAGE):
+        self.eph, self.target, self.horizon = eph, target, horizon
+        self.mass_range = mass_range
+        self.min_damage = min_damage
+        self.original = pred
+        self.params = pred.params.copy()
+        self.prediction = pred           # what will be fired
+        self.best: Optional[Prediction] = None
+        self.best_damage = -1.0
+        self.rounds = 0
+        self.reaims = 0
+        self.solver: Optional[AimSolver] = None
+        self.pending: Optional[Prediction] = None
+        self.done = False
+        self.message = ""
+        self._judge(pred)
+
+    @property
+    def changed(self) -> bool:
+        return self.prediction is not self.original
+
+    @property
+    def reaimed(self) -> bool:
+        return self.prediction.params.angle != self.original.params.angle
+
+    def _hits(self, pred: Prediction) -> bool:
+        return pred.kind == "hit" and pred.hit_body == self.target
+
+    def _finish(self, pred: Prediction, message: str = ""):
+        self.prediction, self.done, self.message = pred, True, message
+        self.pending = self.solver = None
+
+    def _fallback(self, message: str):
+        self._finish(self.best if self.best is not None else self.original, message)
+
+    def _predict(self):
+        self.solver = None
+        self.pending = Prediction(self.eph, self.target, self.params, self.horizon)
+
+    def _reaim(self):
+        w = self.REAIM_WIDTHS[min(self.reaims, len(self.REAIM_WIDTHS) - 1)]
+        self.reaims += 1
+        self.pending = None
+        self.solver = AimSolver(self.eph, self.target, self.params.t0, self.params.speed,
+                                self.params.mass, self.horizon, center=self.original.params.angle,
+                                half_width=w, enough=1, site=self.params.site)
+
+    def _judge(self, pred: Prediction):
+        self.rounds += 1
+        if not self._hits(pred):
+            if pred is self.original:
+                self._finish(pred)           # your miss: nothing to size
+            elif self.reaims < len(self.REAIM_WIDTHS) and self.rounds <= self.MAX_ROUNDS:
+                self._reaim()                # the extra weight bent it away
+            else:
+                self._fallback("The heavier shot would not stay on target.")
+            return
+        dmg = pred.damage
+        if dmg > self.best_damage:
+            self.best, self.best_damage = pred, dmg
+        if dmg >= self.min_damage * 0.999:
+            self._finish(pred)
+            return
+        if self.rounds > self.MAX_ROUNDS:
+            self._fallback("")
+            return
+        M, R = self.eph.mass[self.target], self.eph.radius[self.target]
+        need = calibrated_mass(M, R, pred.v_imp, self.min_damage,
+                               1.0 if pred.zone in ("direct", "bullseye") else pred.graze_factor)
+        if need is None:
+            self._fallback("Arriving too slowly for any mass to do much damage.")
+            return
+        need = min(max(need, self.mass_range[0]), self.mass_range[1])
+        if need <= self.params.mass * 1.001:
+            # The estimate did not climb (a graze that got worse): push 50% harder.
+            need = min(self.params.mass * 1.5, self.mass_range[1])
+            if need <= self.params.mass * 1.001:
+                self._fallback("Even the heaviest shot allowed cannot do more.")
+                return
+        self.params.mass = need
+        self._predict()
+
+    @property
+    def progress(self) -> float:
+        if self.done:
+            return 1.0
+        part = self.pending.progress if self.pending is not None else (
+            self.solver.progress if self.solver is not None else 0.0)
+        return min(0.95, (self.rounds - 1 + part) / self.MAX_ROUNDS)
+
+    def advance(self, budget: float) -> bool:
+        deadline = time.perf_counter() + budget
+        while not self.done:
+            left = deadline - time.perf_counter()
+            if left <= 0:
+                break
+            if self.solver is not None:
+                if not self.solver.advance(left):
+                    continue
+                sols = self.solver.solutions
+                if sols:
+                    self.params.angle = min(
+                        sols, key=lambda x: abs(x.angle - self.original.params.angle)).angle
+                    self._predict()
+                elif self.reaims < len(self.REAIM_WIDTHS):
+                    self._reaim()
+                else:
+                    self._fallback("The heavier shot would not stay on target.")
+                continue
+            if not self.pending.advance(left):
+                continue
+            pred, self.pending = self.pending, None
+            self._judge(pred)
         return self.done
 
 

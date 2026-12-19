@@ -21,6 +21,8 @@ from screens.menu import (
     ScoreboardScene
 )
 from screens.play import PlayScene
+from screens.sector_loading import SectorLoadingScene
+from endless import EndlessRun
 from screens.help import HelpOverlay
 
 
@@ -98,6 +100,17 @@ class App:
     def play(self, level_index: int):
         self.save.last_level_index = level_index
         self.goto(PlayScene(self, level_index))
+
+    def play_endless(self, run: Optional[EndlessRun] = None):
+        """Endless mode: play the run's current sector (a new run if None).
+        Shows the charting screen while a sector is still being built."""
+        if run is None:
+            run = EndlessRun()
+        run.prepare(run.n)
+        if run.current is None or run.error is not None:
+            self.goto(SectorLoadingScene(self, run))
+            return
+        self.goto(PlayScene(self, run.current.level_index, endless=run))
 
     def quit(self):
         self.running = False

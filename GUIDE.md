@@ -35,7 +35,7 @@ Each file only imports from files *before* it in this chain, so nothing ever
 imports in a circle:
 
 ```
-physics -> levels -> saves / sounds -> ui -> effects -> screens -> app -> main
+physics -> levels -> endless -> saves / sounds -> ui -> effects -> screens -> app -> main
 ```
 
 - `physics.py` knows nothing about the screen.
@@ -59,8 +59,12 @@ asks the App instead (`app.show_title()`, `app.show_levels()`,
    on screen until the new one is ready, so it never blinks out.
 3. **Once you stop fiddling, the full flight is computed:** a `Prediction` runs
    the whole trip in the background, up to the level's time horizon.
-4. **You press FIRE** (`fire` → `_start_flight`). Before anything happens, the
-   game:
+4. **You press FIRE** (`fire` → `_start_flight`). First the `ShotCalibrator`
+   (in `physics.py`) sizes the shot: if it would hit the target but do less
+   than 5% damage (`MIN_SHOT_DAMAGE`), the mass is raised just enough, which
+   is planet dependent, since binding energy grows as M²/R. If the heavier
+   slug's gravity bends it off target, the aim is nudged by under a degree.
+   A shot that misses outright is left alone. Then the game:
    - takes a snapshot of the solar system (`eph_before`), so a miss can be
      undone;
    - uses up one shot;
@@ -97,6 +101,37 @@ asks the App instead (`app.show_title()`, `app.show_levels()`,
 | No-launch zone | `physics.no_launch_radius` | You can't put a launch station closer than 4 hitboxes to the target. |
 | Score | `physics.level_score` | 1000 × (U ÷ total launch energy of all your shots)^(1/3). Hits that only soften the target count in full; clean misses count 25% of their energy (`levels.MISS_ENERGY_SHARE`). |
 | Stars | `levels.stars_for` | 1 star for winning, 2 or 3 stars for beating that level's score thresholds (about 45% and 80% of what the targeting computer's own shot scores). |
+
+---
+
+## Endless mode
+
+Reached from the target screen (ENDLESS MODE, or press E). It uses the real
+solar system every time. Each sector adds **obstacles** that pull or push the
+**shot only**: the planets stay on their JPL orbits and never feel them.
+
+- **The physics** (`physics.py`): an `Obstacle` is a point of gravity given in
+  the *target's frame*. x points out from the target's parent (the Sun, or
+  Earth for the Moon) and y points along its orbit, so the layout moves with
+  the target. `ObstacleField` turns that frame into world positions, and
+  `Flight._accel` adds its pull to the shot's equations of motion. A shot that
+  touches a core ends with `end_reason == 4`, and its `Prediction.kind` is
+  `"swallowed"`.
+- **The kinds:** Dark Star (pulls; its core swallows the shot), Repulsor
+  (negative gravity, softened so the push stays finite), Sentinel (a dark star
+  circling the target), Twin Stars (a spinning pair), Gravity Mines (small and
+  deadly, in a line). They unlock in sectors 1, 2, 3, 7 and 5.
+- **Building a sector** (`endless.py`): pick a target. Fly the targeting
+  computer's shot with no obstacles to learn the natural approach direction
+  and arrival speed v. Put a blocker on that approach, then scatter the rest.
+  Strengths come from GM = theta * H * v^2, so a pass at about 2 hitbox radii
+  bends the shot by about theta radians on any planet, and theta grows with
+  the sector number. Finally the targeting computer must find a way through,
+  or the obstacles are weakened and tried again.
+- **Running it:** `EndlessRun` builds sector n+1 on a background thread while
+  you play sector n. `screens/sector_loading.py` covers the first wait.
+  Later sectors are worth 15% more each. When you run out of shots the run
+  ends, and the best run (sectors, points) is saved per profile.
 
 ---
 

@@ -24,14 +24,18 @@ from physics import (
     Flight,
     G,
     LAUNCH_ALTITUDE,
+    MIN_SHOT_DAMAGE,
     MOON,
     N_BODIES,
+    OBSTACLE_INFO,
+    OBSTACLE_SHORT,
     ORBIT_SIZE,
     Prediction,
     PreviewTrack,
     Runaway,
     SCORE_MIN_SPEED,
     SUN,
+    ShotCalibrator,
     ShotParams,
     YEAR,
     binding_energy,
@@ -96,19 +100,36 @@ from ui import (
     pick_unit,
 )
 from effects import Banner, Explosion
-from juice import DebrisLook, FloatText, RockBurst, Shockwave, blit_glow, draw_comet, draw_damage
+from juice import DebrisLook, FloatText, RockBurst, Shockwave, blit_glow, draw_comet, draw_damage, glow
 from screens.base import Scene
+
+
+OBSTACLE_COLORS = {"well": (255, 150, 70), "repulsor": (90, 220, 255), "sentinel": (255, 80, 90),
+                   "twin": (190, 120, 255), "mine": (255, 200, 60)}
+
+
+def _qpx(r: float) -> int:
+    """Glow radius rounded to a few sizes, so the glow cache stays small while zooming."""
+    r = max(4, int(r))
+    step = 4 if r < 40 else 16
+    return (r // step) * step
 
 
 class PlayScene(Scene):
     """One Level: Choose A Launch Site, Aim By Hand, Fire, Learn From The Miss."""
 
-    def __init__(self, app, level_index: int):
+    def __init__(self, app, level_index: int, endless=None):
         super().__init__(app)
         self.level_index = level_index
         self.level = LEVELS[level_index]
+        # Endless mode: the sector's target, with its obstacles in the sky.
+        self.endless = endless
+        self.sector = endless.current if endless is not None else None
+        if self.sector is not None:
+            self.level = self.sector.level
         self.T = self.level.target
         self.eph = Ephemeris()
+        self.eph.obstacles = self.sector.field if self.sector is not None else None
         self.U0 = binding_energy(self.eph.mass[self.T], self.eph.radius[self.T])
         self.cam = Camera(app.screen.get_rect())
         self.t_min = EPOCH_T                  # earliest launch date (now)
@@ -129,6 +150,7 @@ class PlayScene(Scene):
         self.preview_job: Optional[PreviewTrack] = None     # tracking line being computed
         self.dirty_at = 0.0
         self.fire_pending = False
+        self.calib: Optional[ShotCalibrator] = None    # sizing the shot after FIRE
         self.history: List[dict] = []
         self.hit_target = False
         self.wait_time = 0.0
@@ -149,7 +171,7 @@ class PlayScene(Scene):
         self.paused = False
         self.help_open = False
 
-        if level_index == 0 and not app.save.moon_tutorial_completed:
+        if level_index == 0 and endless is None and not app.save.moon_tutorial_completed:
             app.show_help()
         self.toast = ("", 0.0)
         self.world_t = self.t_launch
@@ -168,6 +190,19 @@ class PlayScene(Scene):
         self.assists: List[Tuple[float, int]] = []          # (time, body) gravity assists
         self.sling_pos = None
         self.tutorial = None                  # simple mode: no step-by-step text
+        if self.sector is not None:
+            self._sector_intro()
+            endless.prepare(endless.n + 1)    # build the next sector while this one is played
+
+    def _sector_intro(self):
+        sec = self.sector
+        name = BODIES[self.T].name
+        if sec.new_kinds:
+            title, desc = OBSTACLE_INFO[sec.new_kinds[0]]
+            sub = f"NEW: {title} - {desc}"
+        else:
+            sub = f"{len(sec.field.items)} obstacles guard {name}. They bend your shot, not the planets."
+        self.banner = Banner(f"SECTOR {sec.n}: {name.upper()}", sub, GOLD, 5.0)
 
     # ----------------------------------------------------------- widgets
 
@@ -319,6 +354,7 @@ class PlayScene(Scene):
         """The shot changed: the full flight must be recomputed.  The tracking
         line on screen stays until its replacement is ready."""
         self.pred = None
+        self.calib = None
         self.dirty_at = time.monotonic()
 
     def _set_speed(self, v):
@@ -483,6 +519,9 @@ class PlayScene(Scene):
                 ahead = min(self.level.horizon, 0.25 * 2 * math.pi * math.sqrt(
                     ORBIT_SIZE[self.T] ** 3 / (G * BODIES[SUN].mass)))
                 pts += list(self.eph.positions(self.t_launch + np.linspace(0, ahead, 12))[:, self.T])
+            fld = self.eph.obstacles
+            if fld is not None and fld.n:
+                pts += list(fld.positions(P, self.t_launch))
             # ...and where your last shot passed it, so the miss marker is in view.
             if self.history and self.history[-1]["t0"] >= self.t_min:
                 pred = self.history[-1]["pred"]
@@ -740,7 +779,19 @@ class PlayScene(Scene):
         title, title_color = "MISSED", WARN
 
         # 1. What it struck.
-        if hit and b == SUN:
+        if pred.kind == "swallowed":
+            o = self.eph.obstacles.items[pred.obstacle]
+            oname = OBSTACLE_INFO[o.kind][0].title()
+            summary.append((f"Swallowed by a {oname}.", BAD))
+            summary.append(("Bend round its core - or use its pull to slingshot past.", DIM))
+            title = "SWALLOWED"
+            where = pred.swallow_pos.copy()
+            ui = self.app.ui
+            self.fx.append(Shockwave(lambda q=where: q, (190, 120, 255), ui.px(140), 0.7))
+            self.effects.append((Explosion(ui, (160, 90, 255), "small", seed=self.shots_fired + 3),
+                                 lambda q=where: q))
+            self.cam.shake = max(self.cam.shake, ui.px(5))
+        elif hit and b == SUN:
             summary.append(("Plunged into the Sun.", WARN))
             title = "BURNED UP"
             self.app.sounds.play("thud")
@@ -960,9 +1011,15 @@ class PlayScene(Scene):
     def _win(self, pred, kind):
         score = level_score(self.U0, self.energy_spent)
         lv = self.level
-        new_best = self.app.save.record(lv, score)
-        if self.level_index == 0:
-            self.app.save.complete_moon_tutorial()
+        if self.endless is None:
+            new_best = self.app.save.record(lv, score)
+            if self.level_index == 0:
+                self.app.save.complete_moon_tutorial()
+        else:
+            # Later sectors are worth more: +15% a sector.
+            score = int(round(score * (1.0 + 0.15 * (self.sector.n - 1))))
+            self.endless.won(score)
+            new_best = self.app.save.record_endless(self.endless.cleared, self.endless.total)
         name = BODIES[self.T].name.upper()
         hit = pred.kind == "hit"
         self.result = {"win": True, "score": score, "stars": stars_for(lv, score), "new_best": new_best,
@@ -1023,6 +1080,9 @@ class PlayScene(Scene):
                 self._layout_overlay()
             elif self.shots_left <= 0:
                 self.result = {"win": False}
+                if self.endless is not None:
+                    self.result["new_best"] = self.app.save.record_endless(self.endless.cleared,
+                                                                           self.endless.total)
                 self.state = "result"
                 self.app.sounds.play("fail")
                 self._layout_overlay()
@@ -1120,12 +1180,19 @@ class PlayScene(Scene):
         app, ui = self.app, self.app.ui
         r = app.screen.get_rect()
         btns = []
-        if self.paused:
+        if self.paused and self.endless is not None:
+            btns = [Button("RESUME", self.open_pause, "primary", hint="Esc"),
+                    Button("NEW RUN", lambda: app.play_endless()),
+                    Button("CHOOSE TARGET", lambda: app.show_levels()),
+                    Button("SOUND: " + ("ON" if app.sounds.enabled else "OFF"), self._toggle_sound),
+                    Button("QUIT TO TITLE", lambda: app.show_title(), "ghost")]
+        elif self.paused:
             btns = [Button("RESUME", self.open_pause, "primary", hint="Esc"),
                     Button("RESTART LEVEL", lambda: app.play(self.level_index)),
                     Button("CHOOSE TARGET", lambda: app.show_levels()),
                     Button("SOUND: " + ("ON" if app.sounds.enabled else "OFF"), self._toggle_sound),
                     Button("QUIT TO TITLE", lambda: app.show_title(), "ghost")]
+        if self.paused:
             w, h = ui.px(320), ui.px(48)
             y = r.centery - (len(btns) * (h + ui.px(10))) // 2 + ui.px(20)
             for b in btns:
@@ -1133,10 +1200,18 @@ class PlayScene(Scene):
                 y += h + ui.px(10)
         elif self.state == "result" and self.result is not None:
             nxt = self.level_index + 1
-            btns = [Button("RETRY", lambda: app.play(self.level_index), hint="R")]
-            if self.result["win"] and nxt < len(LEVELS):
-                btns.append(Button("NEXT TARGET", lambda: app.play(nxt), "primary", hint="Enter"))
-            btns.append(Button("TARGETS", lambda: app.show_levels(), "ghost", hint="Esc"))
+            if self.endless is not None:
+                if self.result["win"]:
+                    btns = [Button("NEXT SECTOR", self._next_sector, "primary", hint="Enter"),
+                            Button("END RUN", lambda: app.show_levels(), "ghost", hint="Esc")]
+                else:
+                    btns = [Button("NEW RUN", lambda: app.play_endless(), "primary", hint="Enter"),
+                            Button("TARGETS", lambda: app.show_levels(), "ghost", hint="Esc")]
+            else:
+                btns = [Button("RETRY", lambda: app.play(self.level_index), hint="R")]
+                if self.result["win"] and nxt < len(LEVELS):
+                    btns.append(Button("NEXT TARGET", lambda: app.play(nxt), "primary", hint="Enter"))
+                btns.append(Button("TARGETS", lambda: app.show_levels(), "ghost", hint="Esc"))
             w, h = ui.px(170), ui.px(46)
             total = len(btns) * w + (len(btns) - 1) * ui.px(12)
             x = r.centerx - total // 2
@@ -1145,6 +1220,10 @@ class PlayScene(Scene):
                 b.rect = pygame.Rect(x, y, w, h)
                 x += w + ui.px(12)
         self.overlay_buttons = btns
+
+    def _next_sector(self):
+        self.endless.next()
+        self.app.play_endless(self.endless)
 
     def _toggle_sound(self):
         s = self.app.sounds
@@ -1194,6 +1273,11 @@ class PlayScene(Scene):
             if ev.type == pygame.KEYDOWN:
                 if self.paused and ev.key == pygame.K_ESCAPE:
                     self.open_pause()
+                elif self.state == "result" and self.endless is not None:
+                    if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                        self._next_sector() if self.result["win"] else app.play_endless()
+                    elif ev.key == pygame.K_ESCAPE:
+                        app.show_levels()
                 elif self.state == "result":
                     if ev.key == pygame.K_r:
                         app.play(self.level_index)
@@ -1448,6 +1532,7 @@ class PlayScene(Scene):
         surf.set_clip(self.cam.rect)
         self._draw_target_damage(surf, scr)
         self._draw_zones(surf)
+        self._draw_obstacles(surf)
         self._draw_debris(surf)
         if self.knock is not None:
             self._draw_knock(surf)
@@ -1492,6 +1577,84 @@ class PlayScene(Scene):
         if self.help_open:
             self._draw_help_overlay(surf)
 
+    def _draw_obstacles(self, surf):
+        """Endless mode: dark stars, repulsors, sentinels, twins and mines."""
+        fld = getattr(self.eph, "obstacles", None)
+        if fld is None or not fld.n:
+            return
+        ui, cam = self.app.ui, self.cam
+        t = self.world_t
+        P = self.eph.positions(t)
+        O = fld.positions(P, t)
+        S = cam.to_screen(O)
+        now = time.monotonic()
+        view = cam.rect.inflate(ui.px(200), ui.px(200))
+        # Paths of the ones that circle: the sentinel's orbit, the twins' dance.
+        done = set()
+        for i, o in enumerate(fld.items):
+            key = (o.cx, o.cy, o.radius)
+            if o.radius <= 0 or key in done:
+                continue
+            done.add(key)
+            c = cam.to_screen(self._obstacle_centre(fld, i, P))
+            rr = o.radius * cam.scale
+            if ui.px(6) < rr < 5000:
+                col = lerp_color(BG, OBSTACLE_COLORS[o.kind], 0.35)
+                n = max(24, min(160, int(rr / 4)))
+                for k in range(0, n, 2):                    # dashed
+                    a0, a1 = 2 * math.pi * k / n, 2 * math.pi * (k + 1) / n
+                    pygame.draw.line(surf, col, (c[0] + rr * math.cos(a0), c[1] + rr * math.sin(a0)),
+                                     (c[0] + rr * math.cos(a1), c[1] + rr * math.sin(a1)), 1)
+        labelled = set()
+        for i, o in enumerate(fld.items):
+            x, y = float(S[i][0]), float(S[i][1])
+            if not view.collidepoint(x, y):
+                continue
+            col = OBSTACLE_COLORS[o.kind]
+            core = max(ui.px(3 if o.kind == "mine" else 5), int(o.core * cam.scale))
+            if core > 4000:
+                continue
+            if o.kind == "repulsor":
+                size = max(ui.px(14), min(ui.px(260), int(1.2 * o.soft * cam.scale)))
+                for k in range(3):                          # rings pushing outward
+                    f = ((now * 0.6 + k / 3.0) % 1.0)
+                    pygame.draw.circle(surf, lerp_color(BG, col, 1.0 - f), (x, y), max(2, int(size * f)),
+                                       max(1, ui.px(2)))
+                blit_glow(surf, (x, y), _qpx(size * 0.5), lerp_color((0, 0, 0), col, 0.5))
+                pygame.draw.circle(surf, (235, 250, 255), (x, y), ui.px(4))
+            else:
+                halo = min(ui.px(240), max(core * 3, ui.px(12)))
+                blit_glow(surf, (x, y), _qpx(halo), lerp_color((0, 0, 0), col, 0.55))
+                pygame.draw.circle(surf, (0, 0, 0), (x, y), core)
+                ring = core + max(1, ui.px(2))
+                pygame.draw.circle(surf, col, (x, y), ring, max(1, ui.px(2)))
+                if o.kind != "mine":                        # accretion swirl
+                    spin = now * (2.2 if o.kind != "sentinel" else 3.0)
+                    rect = pygame.Rect(0, 0, 2 * ring + ui.px(8), 2 * ring + ui.px(8))
+                    rect.center = (int(x), int(y))
+                    for k in range(2):
+                        a = spin + k * math.pi
+                        pygame.draw.arc(surf, lerp_color(col, (255, 255, 255), 0.4), rect, a, a + 1.2,
+                                        max(1, ui.px(2)))
+                else:
+                    pulse = 0.5 + 0.5 * math.sin(now * 5 + i)
+                    pygame.draw.circle(surf, lerp_color(col, (255, 255, 255), pulse * 0.5), (x, y),
+                                       max(1, core // 2))
+            # Name each one while aiming (a twin pair or a mine field once).
+            tag = o.kind if o.kind in ("twin", "mine") else i
+            if self.state == "aim" and tag not in labelled:
+                labelled.add(tag)
+                ui.blit(surf, OBSTACLE_INFO[o.kind][0], (x, y + core + ui.px(8)), "tiny", col, True, "midtop")
+
+    @staticmethod
+    def _obstacle_centre(fld, i, P):
+        """World position of the point obstacle i circles."""
+        o = fld.items[i]
+        rel = P[fld.target] - P[fld.parent]
+        n = math.hypot(float(rel[0]), float(rel[1])) or 1.0
+        ux, uy = rel[0] / n, rel[1] / n
+        return P[fld.target] + np.array([o.cx * ux - o.cy * uy, o.cx * uy + o.cy * ux])
+
     def _draw_simple_hud(self, surf):
         """Pause and help icons top-left."""
         ui = self.app.ui
@@ -1514,6 +1677,10 @@ class PlayScene(Scene):
             lines = [(l, c) for text, c in self.history[-1]["lines"][:4]
                      for l in ui.wrap(text, "small", right - x)[:2]][:5]
         
+        elif self.state == "aim" and self.sector is not None:
+            lines = [("OBSTACLES  (they bend only your shot)", GOLD)]
+            for kind in self.sector.kinds():
+                lines.append((f"{OBSTACLE_INFO[kind][0]}: {OBSTACLE_SHORT[kind]}", OBSTACLE_COLORS[kind]))
         elif self.state == "flight":
             lines = [("Hold Space to speed up, S to skip.", FAINT)]
         else:
@@ -1878,15 +2045,19 @@ class PlayScene(Scene):
         self.btn_menu.draw(surf, ui)
         self.btn_help.draw(surf, ui)
         name = BODIES[self.T].name.upper()
-        ui.blit(surf, f"TARGET {self.level_index + 1}:  {name}", (ui.px(222), bar.centery), "h2", TEXT, True,
-                "midleft")
+        label = (f"SECTOR {self.sector.n}:  {name}" if self.sector is not None
+                 else f"TARGET {self.level_index + 1}:  {name}")
+        ui.blit(surf, label, (ui.px(222), bar.centery), "h2", TEXT, True, "midleft")
         days = (self.world_t - EPOCH_T) / DAY
         ui.blit(surf, fmt_date(self.world_t), (bar.centerx, bar.centery - ui.px(8)), "h2", TEXT, True, "center")
         ui.blit(surf, f"day {days:,.0f} of the mission", (bar.centerx, bar.centery + ui.px(12)), "tiny", DIM,
                 anchor="center")
         x = r.w - ui.px(16)
-        best = self.app.save.best.get(BODIES[self.T].name, 0)
-        img = ui.text(f"best {best:,}" if best else "no best yet", "small", GOLD if best else FAINT)
+        if self.endless is not None:
+            img = ui.text(f"run {self.endless.total:,} pts", "small", GOLD)
+        else:
+            best = self.app.save.best.get(BODIES[self.T].name, 0)
+            img = ui.text(f"best {best:,}" if best else "no best yet", "small", GOLD if best else FAINT)
         surf.blit(img, img.get_rect(midright=(x, bar.centery)))
         x -= img.get_width() + ui.px(26)
         for k in range(SHOTS_PER_LEVEL):
@@ -2010,7 +2181,8 @@ class PlayScene(Scene):
         # ---- fire
         ok_site = self.site is None or self.station_problem(self.site) is None
         self.btn_fire.enabled = self.state == "aim" and eph.alive[T] and ok_site and not self.placing
-        self.btn_fire.label = "LAUNCHING..." if self.fire_pending else "FIRE"
+        self.btn_fire.label = ("CALIBRATING..." if self.calib is not None and not self.calib.done
+                               else "LAUNCHING..." if self.fire_pending else "FIRE")
         self.btn_fire.draw(surf, ui)
 
     def _draw_flight_panel(self, surf):
@@ -2086,7 +2258,9 @@ class PlayScene(Scene):
         ui.panel(surf, box, PANEL, 240, GOLD if res["win"] else PANEL_EDGE)
         name = BODIES[self.T].name.upper()
         y = box.y + ui.px(24)
-        if res["win"]:
+        if self.endless is not None:
+            self._draw_endless_result(surf, box, res)
+        elif res["win"]:
             title = {"destroyed": f"{name} DESTROYED", "knocked": f"{name} KNOCKED OUT OF ORBIT",
                      "unbound": f"{name} FLUNG OUT OF ORBIT"}[res["kind"]]
             ui.blit(surf, title, (box.centerx, y), "h1", GOLD, True, "midtop")
@@ -2128,6 +2302,50 @@ class PlayScene(Scene):
                 y += ui.px(22)
         for b in self.overlay_buttons:
             b.draw(surf, ui)
+
+    def _draw_endless_result(self, surf, box, res):
+        ui, run = self.app.ui, self.endless
+        y = box.y + ui.px(24)
+        name = BODIES[self.T].name.upper()
+        if res["win"]:
+            ui.blit(surf, f"SECTOR {self.sector.n} CLEARED", (box.centerx, y), "h1", GOLD, True, "midtop")
+            y += ui.px(36)
+            how = {"destroyed": f"{name} destroyed", "knocked": f"{name} knocked out of orbit",
+                   "unbound": f"{name} flung out of orbit"}[res["kind"]]
+            ui.blit(surf, how, (box.centerx, y), "small", DIM, anchor="midtop")
+            y += ui.px(26)
+            draw_stars(surf, ui, (box.centerx, y + ui.px(14)), res["stars"], 15)
+            y += ui.px(40)
+            ui.blit(surf, f"+{res['score']:,} points", (box.centerx, y), "big", TEXT, True, "midtop")
+            y += ui.px(52)
+            rows = [("Run total", f"{run.total:,} pts"),
+                    ("Sectors cleared", f"{run.cleared}"),
+                    ("Shots used", f"{res['shot']} of {SHOTS_PER_LEVEL}"),
+                    (f"Winning shot, from {res['site']}", f"{fmt_mass(res['mass'])} at {fmt_speed(res['speed'])}"),
+                    ("Sector bonus", f"+{15 * (self.sector.n - 1)}%")]
+            nxt = run.ready(run.n + 1)
+            foot = ("Next sector charted. Ready when you are." if nxt is not None
+                    else "Charting the next sector...")
+        else:
+            ui.blit(surf, "RUN OVER", (box.centerx, y), "h1", BAD, True, "midtop")
+            y += ui.px(50)
+            ui.blit(surf, f"{run.cleared} sector{'s' if run.cleared != 1 else ''} cleared", (box.centerx, y),
+                    "big", TEXT, True, "midtop")
+            y += ui.px(52)
+            hp = self.eph.hp[self.T] if self.eph.alive[self.T] else 0.0
+            rows = [("Run total", f"{run.total:,} pts"),
+                    (f"{BODIES[self.T].name} survived with", self._pct(hp))]
+            eb = self.app.save.endless_best
+            rows.append(("Best run", f"{eb['sectors']} sectors, {eb['score']:,} pts"))
+            foot = "Every run charts new sectors. Look for slingshots round the dark stars."
+        if res.get("new_best"):
+            ui.blit(surf, "NEW BEST RUN", (box.centerx, y - ui.px(8)), "small", GOOD, True, "midtop")
+            y += ui.px(16)
+        for a, b in rows:
+            ui.blit(surf, a, (box.x + ui.px(32), y), "small", DIM)
+            ui.blit(surf, b, (box.right - ui.px(32), y), "small", TEXT, anchor="topright")
+            y += ui.px(19)
+        ui.blit(surf, foot, (box.centerx, y + ui.px(6)), "tiny", FAINT, anchor="midtop")
 
     def _draw_help_overlay(self, surf):
         ui = self.app.ui
@@ -2358,7 +2576,40 @@ class PlayScene(Scene):
             left = (COMPUTE_BUDGET + 0.004 if self.fire_pending else COMPUTE_BUDGET) - (time.perf_counter() - start)
             self.pred.advance(max(0.002, left))
         if self.fire_pending and self.pred is not None and self.pred.done:
+            # Size the shot so a hit always does real damage, then launch.
+            if self.calib is None:
+                self.calib = ShotCalibrator(self.eph, self.T, self.pred, self.level.horizon, MASS_RANGE)
+            if not self.calib.done:
+                left = COMPUTE_BUDGET + 0.004 - (time.perf_counter() - start)
+                if not self.calib.advance(max(0.002, left)):
+                    return
+            self._apply_calibration()
             self._start_flight()
+
+    def _apply_calibration(self):
+        """Adopt what the shot calibrator settled on: the (heavier) mass, and
+        the tiny aim nudge if the extra weight had bent it off the target."""
+        cal, self.calib = self.calib, None
+        if cal is None:
+            return
+        pred = cal.prediction
+        self.pred = pred
+        if cal.changed:
+            old = cal.original.params.mass
+            p = pred.params
+            # Set directly: going through _set_mass would throw the shot away.
+            self.mass = p.mass
+            self.mass_slider.value = p.mass
+            self.mass_unit = pick_unit(p.mass, MASS_REFS, self.mass_unit).key
+            self.angle = p.angle
+            what = f"at least {MIN_SHOT_DAMAGE:.0%} damage" if pred.damage >= MIN_SHOT_DAMAGE * 0.999 \
+                else f"{pred.damage:.1%} damage (the most it can do)"
+            msg = f"Mass auto-calibrated: {fmt_mass(old)} -> {fmt_mass(p.mass)} for {what}"
+            if cal.reaimed:
+                msg += ", aim nudged to stay on target"
+            self._toast(msg, 4.5)
+        elif cal.message:
+            self._toast(cal.message, 4.0)
 
     def _preview_current(self, pv: Optional["PreviewTrack"], cur: ShotParams) -> bool:
         if pv is None or pv.eph_version != self.eph.version:
