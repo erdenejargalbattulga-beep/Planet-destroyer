@@ -5,8 +5,8 @@ PLANET BREAKER
 A planet-shooting game on real Newtonian physics.
 
 You run a mass driver on Earth - or a launch station anywhere in the solar
-system.  Each level names a target - the Moon, Mars, Mercury, Venus,
-Jupiter, Saturn, Uranus, Neptune or Pluto - and you get five shots to
+system.  Each level names a target - the Moon, Venus, Mars, Mercury,
+Jupiter, Uranus, Saturn, Neptune or Pluto - and you get five shots to
 destroy it or knock it out of its orbit.  You choose everything yourself,
 to any precision you like: the launch site, the shot's MASS, its launch
 SPEED and DIRECTION, and the launch DATE.  Gravity does the rest.  There is
@@ -78,10 +78,11 @@ and that moment becomes your new launch moment.
 
 SCORING
 -------
-        score = 1000 * (U / E_spent)^(1/3)
+        score = 1000 + 1000 * (U / E_spent)^0.2 + 150 per unused shot + tricks
 
-E_spent is the launch kinetic energy (1/2 m v^2) of every shot you fired on
-the level.  Softening-up hits count in full; clean misses count only 25%.  Lighter and slower
+E_spent is the launch kinetic energy (1/2 m v^2) of the shots you fired on
+the level.  Clean misses cost nothing; softening-up hits count half.  A
+cancelled shot (C, mid-flight) is refunded.  Lighter and slower
 shots score more; let physics supply the energy - the Sun's pull, the
 target's own motion, its gravity, a good launch window.  Launch speeds
 below 1 km/s count as 1 km/s.

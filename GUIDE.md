@@ -22,7 +22,8 @@ The game is a real solar system plus one rock that you throw.
    - It may damage the planet (some energy).
    - It may knock the planet off its orbit (enough push).
    - It may do nothing (too weak).
-4. **Score = how little energy you used.** Lighter and slower shots score more.
+4. **Score: winning is what counts.** Every win is worth 1,000, plus a bonus
+   for lighter, slower shots, plus 150 for every shot you did not need.
 
 Everything else is presentation: drawing, menus, sliders, sounds and
 animations.
@@ -67,7 +68,8 @@ asks the App instead (`app.show_title()`, `app.show_levels()`,
    A shot that misses outright is left alone. Then the game:
    - takes a snapshot of the solar system (`eph_before`), so a miss can be
      undone;
-   - uses up one shot;
+   - uses up one shot (CANCEL SHOT, or C, calls the shot back mid-flight:
+     nothing it would have done happens and you get the shot back);
    - adds the shot's launch energy to your running total (this is what your
      score is based on).
 5. **The flight plays out on screen.** The shot moves along the precomputed
@@ -99,8 +101,8 @@ asks the App instead (`app.show_title()`, `app.show_levels()`,
 | Hit zones | `Prediction._classify_hit` | **Direct:** the shot touched the real surface. **Bullseye:** the inner 12% of the hitbox, full damage. **Outer:** the rest, 20–80% damage depending on how close to the centre. |
 | Knocked out of orbit | `Ephemeris.orbit_change` | If a hit or a close pass changes the orbit's size by more than 20%, or makes it very stretched (eccentricity over 0.5), or frees the planet completely, that is a win too. |
 | No-launch zone | `physics.no_launch_radius` | You can't put a launch station closer than 4 hitboxes to the target. |
-| Score | `physics.level_score` | 1000 × (U ÷ total launch energy of all your shots)^(1/3). Hits that only soften the target count in full; clean misses count 25% of their energy (`levels.MISS_ENERGY_SHARE`). |
-| Stars | `levels.stars_for` | 1 star for winning, 2 or 3 stars for beating that level's score thresholds (about 45% and 80% of what the targeting computer's own shot scores). |
+| Score | `physics.level_score` | 1000 for the win + 1000 × (U ÷ launch energy)^0.2 (efficiency) + 150 per unused shot + trick points. Clean misses cost nothing (`levels.MISS_ENERGY_SHARE`); softening-up hits count half their energy (`levels.HIT_ENERGY_SHARE`). |
+| Stars | `levels.stars_for` | 1 star for winning, 2 or 3 stars for beating that level's score thresholds (about 62% and 85% of the targeting computer's own shot winning first time). |
 
 ---
 
@@ -126,8 +128,17 @@ solar system every time. Each sector adds **obstacles** that pull or push the
   and arrival speed v. Put a blocker on that approach, then scatter the rest.
   Strengths come from GM = theta * H * v^2, so a pass at about 2 hitbox radii
   bends the shot by about theta radians on any planet, and theta grows with
-  the sector number. Finally the targeting computer must find a way through,
-  or the obstacles are weakened and tried again.
+  the sector number (about 0.84 rad, 48 degrees, in sector 1, up to 1.6). Finally
+  the targeting computer must find a way through, or the obstacles are
+  weakened and tried again.
+- **Seeing the physics** (`screens/play.py`): a grid of space is dented
+  round each obstacle by GM / v^2, the length over which it bends a passing
+  shot (in for a pull, out for a push). In flight, a tether joins the shot to
+  each obstacle gripping it, as bright as the real acceleration, with an arrow
+  for the net push. `_obstacle_encounters` walks the integrated path for each
+  pass: going in drops into bullet time, the closest pass jolts the camera,
+  and coming out shows what it did to the shot (BENT 40 degrees, SLINGSHOT
+  +2.1 km/s), measured from the shot's velocity relative to the target.
 - **Running it:** `EndlessRun` builds sector n+1 on a background thread while
   you play sector n. `screens/sector_loading.py` covers the first wait.
   Later sectors are worth 15% more each. When you run out of shots the run
@@ -152,8 +163,13 @@ solar system every time. Each sector adds **obstacles** that pull or push the
   The multiplier is x(1 + combo), up to x8. Sector score is
   (base + tricks) x combo x sector bonus. The `pulse` loop gets louder as the
   combo climbs.
-- **Payoff:** in the last moments before a hit, playback slows to 0.3x and the
-  screen darkens (`brace`), then the impact slams. Score gems (`ScoreGem`)
+- **Payoff:** about 1.6 s before a hit on the target the game drops into slow
+  motion (`braced`, `_brace_scale`): game time sinks to 15% within a tenth of
+  a second, so the shot, sparks, rings and pulses all slow together, while
+  the camera (in real time) pushes in on the shot and the spot it will strike.
+  A vignette darkens the sky round the action, cinema bars slide in, a
+  lock-on reticle closes on the impact point and the `whoosh` swells, then
+  the impact slams. Score gems (`ScoreGem`)
   fly from the broken planet into the score on the card. The integrity bar
   sheds chunks (`BarChunks`) and drains a white ghost behind it. Result rows
   reveal one by one, the total counts up, and the combo row slams in.
@@ -308,8 +324,9 @@ Each `Level` gives:
 - how far ahead in time a flight is followed (the "horizon");
 - the scores needed for 2 and 3 stars.
 
-The order is Moon, Mars, Mercury, Venus, Jupiter, Saturn, Uranus, Neptune,
-Pluto.
+The order is easiest first, measured by how forgiving the aim is (the share of
+launch directions from Earth that hit): Moon, Venus, Mars, Mercury, Jupiter,
+Uranus, Saturn, Neptune, Pluto.
 
 It also holds the game-wide settings:
 
@@ -479,7 +496,7 @@ opening a window. Among them:
 - The knock-out rule works.
 - The hit zones give the right damage.
 - The 5% minimum is in place.
-- Lighter, slower shots score more.
+- Lighter, slower shots score more (and every win scores at least 1,000).
 
 Every check prints PASS or FAIL. Run it after changing anything in
 `physics.py`.

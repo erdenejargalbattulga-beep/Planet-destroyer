@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pygame
 
-from ui import BG, TEXT, UI, lerp_color
+from ui import BG, TEXT, UI, fblits, lerp_color
 
 
 # =============================================================================
@@ -80,8 +80,8 @@ class Explosion:
         if young.size:
             g = Explosion._spark_glow(self.ui.px(7))
             half = g.get_width() // 2
-            surf.fblits([(g, (head_i[i][0] - half, head_i[i][1] - half)) for i in young.tolist()],
-                        pygame.BLEND_RGB_ADD)
+            fblits(surf, [(g, (head_i[i][0] - half, head_i[i][1] - half)) for i in young.tolist()],
+                   pygame.BLEND_RGB_ADD)
 
     _glow_cache: dict = {}
 

@@ -71,7 +71,7 @@ class MenuBackground:
         self.video_path = _find_video()
         self.backend = "none"
         self.fps, self.duration = 24.0, 0.0
-        self._queue: deque = deque()                   # (generation, frame index, bytes)
+        self._queue: deque = deque()                   # (generation, frame index, bytes, (window, decode) size)
         self._lock = threading.Lock()
         self._want: Optional[tuple] = None             # (window size, decode size) asked for by draw()
         self._gen = 0                                  # bumped on every (re)start of the decoder
@@ -161,7 +161,7 @@ class MenuBackground:
                         raise RuntimeError(err.splitlines()[-1] if err else "no frames decoded")
                     with self._lock:
                         if self._gen == gen:
-                            self._queue.append((gen, first + k, buf))
+                            self._queue.append((gen, first + k, buf, want))   # the size it was decoded at
                     k += 1
                 try:
                     proc.kill()
@@ -193,12 +193,15 @@ class MenuBackground:
                 item = self._queue.popleft()
                 if item[0] == self._gen:
                     newest = item
-        if newest is not None and self._want is not None:
-            img = pygame.image.frombuffer(newest[2], self._want[1], "RGB")
-            if self._want[0] != self._want[1]:
-                img = pygame.transform.scale(img, self._want[0])   # only for huge windows
+        if newest is not None:
+            # Use the frame's own size: right after a resize, self._want is
+            # already the new size while frames of the old one are still queued.
+            win_size, dec_size = newest[3]
+            img = pygame.image.frombuffer(newest[2], dec_size, "RGB")
+            if win_size != dec_size:
+                img = pygame.transform.scale(img, win_size)   # only for huge windows
             self._frame = img.convert() if pygame.display.get_surface() is not None else img
-            self._frame_for = self._want[0]
+            self._frame_for = win_size
         if self._frame is not None:
             self.video_alpha = min(255.0, self.video_alpha + 255.0 * dt / 1.2)
 

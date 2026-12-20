@@ -102,6 +102,7 @@ class UI:
         self.fonts = {}
         self.cache: Dict[tuple, "pygame.Surface"] = {}
         self.panel_cache: Dict[tuple, "pygame.Surface"] = {}
+        self.veil_cache: Dict[tuple, "pygame.Surface"] = {}
 
     def px(self, v: float) -> int:
         return max(1, int(round(v * self.scale)))
@@ -170,16 +171,21 @@ class UI:
         return lines
 
     def veil(self, surf, rgba):
-        """Full-screen translucent overlay (cached per size and colour)."""
-        rgba = tuple(int(c) for c in rgba[:3]) + (int(rgba[3]) // 8 * 8,)
-        key = ("veil", surf.get_size(), rgba)
-        img = self.panel_cache.get(key)
+        """Full-screen translucent overlay.  One plain surface per size and
+        colour, with the alpha applied at blit time - caching one full-screen
+        surface per alpha level cost megabytes each and thrashed the cache."""
+        a = max(0, min(255, int(rgba[3])))
+        if a <= 0:
+            return
+        key = (surf.get_size(), tuple(int(c) for c in rgba[:3]))
+        img = self.veil_cache.get(key)
         if img is None:
-            if len(self.panel_cache) > 64:
-                self.panel_cache.clear()
-            img = pygame.Surface(surf.get_size(), pygame.SRCALPHA)
-            img.fill(rgba)
-            self.panel_cache[key] = img
+            if len(self.veil_cache) > 8:
+                self.veil_cache.clear()
+            img = pygame.Surface(surf.get_size())
+            img.fill(key[1])
+            self.veil_cache[key] = img
+        img.set_alpha(a)
         surf.blit(img, (0, 0))
 
     def panel(self, surf, rect, color=PANEL, alpha=232, edge=PANEL_EDGE, radius=12):

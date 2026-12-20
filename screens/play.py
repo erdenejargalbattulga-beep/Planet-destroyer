@@ -34,12 +34,15 @@ from physics import (
     PreviewTrack,
     Runaway,
     SCORE_MIN_SPEED,
+    SPARE_SHOT_POINTS,
     SUN,
+    WIN_POINTS,
     ShotCalibrator,
     ShotParams,
     YEAR,
     binding_energy,
     date_to_t,
+    efficiency_points,
     hermite,
     hitbox_radius,
     launch_states,
@@ -51,6 +54,7 @@ from physics import (
 )
 from levels import (
     COMPUTE_BUDGET,
+    HIT_ENERGY_SHARE,
     LEVELS,
     MASS_RANGE,
     MAX_WAIT,
@@ -101,7 +105,7 @@ from ui import (
 )
 from effects import Banner, Explosion
 from juice import (BarChunks, DebrisLook, FloatText, RockBurst, ScoreGem, Shockwave, blit_glow, combo_color,
-                   draw_combo_meter, draw_comet, draw_damage, glow)
+                   draw_combo_meter, draw_comet, draw_damage, draw_vignette, glow)
 from style import TRICK_COLORS, find_tricks
 from screens.base import Scene
 
@@ -168,6 +172,8 @@ class PlayScene(Scene):
         self.pull_dom = -1
         self.rewind: Optional[dict] = None
         self.flash = 0.0
+        self.obstacle_events: list = []
+        self._pull_q = 0.0                    # how hard the obstacles grip the shot right now (0..1)
         self.result = None
         self.result_rate = 1.5 * DAY
         self.paused = False
@@ -197,8 +203,11 @@ class PlayScene(Scene):
         self.score_shown = self.score_goal = start_score
         self.score_kick = 0.0
         self.combo_kick = 0.0
-        self.brace = 0.0
-        self.braced = False
+        self.brace = 0.0                      # how strongly the slow-motion look is on (0..1)
+        self.braced = False                   # the shot in the air is in its pre-impact slow motion
+        self.brace_age = 0.0                  # real seconds since the slow motion began
+        self._brace_focus: Optional[Tuple[float, float]] = None
+        self.clock = 0.0                      # game-time clock for pulses (slows with slow motion)
         self.result_age = 0.0
         self._revealed = set()
         if endless is not None and getattr(endless, "best_before", None) is None:
@@ -251,6 +260,7 @@ class PlayScene(Scene):
         self.btn_fire = Button("FIRE", self.fire, "fire", hint="Space", size="h2")
         self.btn_menu = Button("MENU", self.open_pause, "ghost", hint="Esc", size="small")
         self.btn_help = Button("HELP", self.open_help, "ghost", hint="H", size="small")
+        self.btn_cancel = Button("CANCEL SHOT", self.cancel_shot, "normal", hint="C", size="small")
 
         self.btn_help_close = Button(
             "GOT IT — LET'S PLAY",
@@ -280,6 +290,8 @@ class PlayScene(Scene):
         self.btn_help.style = "normal"
         w = min(ui.px(290), r.w // 3)
         self.card = pygame.Rect(r.right - w - ui.px(12), ui.px(12), w, ui.px(250))
+        self.btn_cancel.rect = pygame.Rect(0, 0, ui.px(190), ui.px(38))
+        self.btn_cancel.rect.midbottom = (r.centerx, r.bottom - ui.px(18))
 
     # Bottom panel: mass slider + "how to shoot" text
         bw = min(ui.px(820), r.w - ui.px(40))
@@ -662,6 +674,119 @@ class PlayScene(Scene):
         self.trick_chain = 0
         self.trick_points = 0
         self.braced = False
+        self.brace_age = 0.0
+        self.obstacle_events = self._obstacle_encounters(pred)
+        self._pull_q = 0.0
+
+    # ------------------------------------------------- obstacles in flight
+
+    def _obstacle_ref(self, fallback_v: float = 20e3):
+        """(arrival speed, hitbox size) the sector's obstacles were tuned for."""
+        fld = self.eph.obstacles
+        H = fld.h_ref or hitbox_radius(self.eph.radius[self.T], self.T)
+        return (fld.v_ref or fallback_v), H
+
+    def _obstacle_encounters(self, pred) -> list:
+        """Walk the real (integrated) flight path and find each pass through an
+        obstacle's grip: where it starts and ends, which obstacle pulled
+        hardest, and what it did to the shot - the turn of its velocity and
+        its change of speed, both measured relative to the target (what the
+        target will feel)."""
+        fld = self.eph.obstacles
+        if fld is None or not fld.n:
+            return []
+        ts, rs, vs = pred.path()
+        if len(ts) < 3:
+            return []
+        P = self.eph.positions(ts)
+        O = fld.positions_many(P, ts)                         # (m, n, 2)
+        if O.shape[0] != len(ts):
+            O = np.swapaxes(O, 0, 1)
+        d = O - rs[:, None, :]
+        r2 = np.einsum("mnj,mnj->mn", d, d) + fld.soft2[None]
+        _, V = self.eph.state(ts)
+        vrel = vs - V[:, self.T]
+        v_ref, H = self._obstacle_ref(float(np.median(np.hypot(*vrel.T))))
+        q = np.abs(fld.gm)[None] / r2 * H / (v_ref * v_ref)   # pull, in units of "bends a shot at speed v by 1 rad per hitbox"
+        grip = q.max(axis=1) >= 0.12
+        events = []
+        k = 0
+        m = len(ts)
+        while k < m:
+            if not grip[k]:
+                k += 1
+                continue
+            i0 = k
+            while k < m and grip[k]:
+                k += 1
+            i1 = k - 1
+            a, b = max(0, i0 - 1), min(m - 1, i1 + 1)
+            dom = int(np.argmax(q[i0:i1 + 1].max(axis=0)))
+            peak = i0 + int(np.argmax(q[i0:i1 + 1, dom]))
+            va, vb = vrel[a], vrel[b]
+            turn = math.degrees(math.atan2(va[0] * vb[1] - va[1] * vb[0], va[0] * vb[0] + va[1] * vb[1]))
+            dv = float(np.hypot(*vb) - np.hypot(*va))
+            events.append({"t_in": float(ts[i0]), "t_peak": float(ts[peak]), "t_out": float(ts[b]),
+                           "obs": dom, "turn": turn, "dv": dv, "v_in": float(np.hypot(*va)),
+                           "strength": float(q[peak, dom]), "end": b >= m - 1, "stage": 0})
+        return events
+
+    def _obstacle_flight_fx(self):
+        """Play the obstacle encounters as the shot reaches them: a dip into
+        slow motion going in, a jolt at the closest pass, and what it did to
+        the shot coming out."""
+        ui = self.app.ui
+        fld = self.eph.obstacles
+        t = self.flight_t
+        for ev in self.obstacle_events:
+            o = fld.items[ev["obs"]]
+            col = OBSTACLE_COLORS[o.kind]
+            if ev["stage"] == 0 and t >= ev["t_in"]:
+                ev["stage"] = 1
+                if ev["strength"] > 0.25 and not self.braced:
+                    self.slowmo = max(self.slowmo, 0.5 + min(0.9, ev["strength"]))   # bullet time through the pass
+                    self.app.sounds.play("pulse")
+            if ev["stage"] == 1 and t >= ev["t_peak"]:
+                ev["stage"] = 2
+                i = ev["obs"]
+                where = lambda i=i: self.eph.obstacles.positions(self.eph.positions(self.world_t), self.world_t)[i]
+                self.fx.append(Shockwave(where, col, ui.px(70 + 90 * min(1.0, ev["strength"])), 0.6, 3))
+                self.cam.shake = max(self.cam.shake, ui.px(2 + 7 * min(1.0, ev["strength"])))
+                self.cam.punch(0.03 + 0.05 * min(1.0, ev["strength"]))
+            if ev["stage"] == 2 and t >= ev["t_out"]:
+                ev["stage"] = 3
+                if ev["end"]:
+                    continue                                   # swallowed / struck: that has its own show
+                turn, dv = abs(ev["turn"]), ev["dv"]
+                if dv > 0.08 * ev["v_in"]:
+                    text = f"SLINGSHOT +{dv / 1e3:.1f} km/s"
+                elif dv < -0.08 * ev["v_in"]:
+                    text = f"BRAKED {dv / 1e3:.1f} km/s"
+                elif turn >= 4:
+                    text = f"{'PUSHED' if o.kind == 'repulsor' else 'BENT'} {turn:.0f}\u00b0"
+                else:
+                    continue
+                p = self.flight_pred.position(t) + self.shot_shift(t)
+                self.fx.append(FloatText(text, lambda q=p.copy(): q, col, "h1", 2.2, 70))
+
+    # The breath before impact (a shot about to hit the target): playback
+    # sinks to BRACE_FLOOR of its speed within BRACE_EASE seconds and stays
+    # there, so the last stretch takes about BRACE_REAL seconds of real time.
+    BRACE_REAL = 1.6
+    BRACE_FLOOR = 0.15
+    BRACE_EASE = 0.12
+
+    def _brace_scale(self) -> float:
+        """How fast game time runs right now: 1 normally, much slower while bracing."""
+        if self.state != "flight" or not self.braced:
+            return 1.0
+        f = self.BRACE_FLOOR
+        return f + (1.0 - f) * math.exp(-self.brace_age / self.BRACE_EASE)
+
+    def _brace_lead(self) -> float:
+        """Screen seconds of normal-speed playback the slowed stretch covers."""
+        f, e, d = self.BRACE_FLOOR, self.BRACE_EASE, self.BRACE_REAL
+        return f * d + (1.0 - f) * e * (1.0 - math.exp(-d / e))
 
     @staticmethod
     def _playback_tables(segments, launch_ramp: float = 0.45, brake: float = 0.9, n: int = 400):
@@ -735,16 +860,17 @@ class PlayScene(Scene):
         keys = pygame.key.get_pressed()
         mult = 4.0 if (keys[pygame.K_SPACE] or keys[pygame.K_RSHIFT] or keys[pygame.K_LSHIFT]) else 1.0
         # The breath before impact: the last moments before a hit on the
-        # target crawl, the world darkens and goes quiet - then BOOM.
+        # target go into slow motion (update() slows dt via _brace_scale), the
+        # camera pushes in, the edges darken and it goes quiet - then BOOM.
         pred = self.flight_pred
-        if (pred.kind == "hit" and pred.hit_body == self.T and self.play_seg == len(self.segments) - 1
-                and self.segments[self.play_seg][2] - self.play_age < 0.8):
-            if not self.braced:
-                self.braced = True
-                self.app.sounds.play("whoosh")
-                self.cam.punch(0.2)
-            self.brace = min(1.0, self.brace + dt * 3.0)
-            mult *= 0.3
+        if (not self.braced and pred.kind == "hit" and pred.hit_body == self.T
+                and self.play_seg == len(self.segments) - 1
+                and self.segments[self.play_seg][2] - self.play_age <= self._brace_lead() * mult):
+            self.braced = True
+            self.brace_age = 0.0
+            self.brace_t0 = self.flight_t
+            self.app.sounds.play("whoosh")
+            self.cam.punch(0.08)
         self.play_age += dt * mult
         while self.play_seg < len(self.segments):
             a, b, d = self.segments[self.play_seg]
@@ -761,7 +887,22 @@ class PlayScene(Scene):
         self.world_t = self.flight_t
         while self.shot_tricks and self.shot_tricks[0].t <= self.flight_t:
             self._pop_trick(self.shot_tricks.pop(0))
-        if self.play_seg == len(self.segments) - 1 and len(self.segments) > 1 and self.flight_focus >= 0:
+        if self.obstacle_events:
+            self._obstacle_flight_fx()
+        if self.braced and self.eph.alive[self.T]:
+            # Slow motion: push in on the shot and the spot where it will strike,
+            # tighter and tighter as it closes (single-segment flights too).
+            T = self.T
+            p = pred.position(self.flight_t) + self.shot_shift(self.flight_t)
+            imp = pred.position(pred.t_hit) + self.shot_shift(pred.t_hit)
+            P = self.eph.positions(self.flight_t)
+            off = self.flight_offsets()
+            if off is not None:
+                P = P + off
+            H = hitbox_radius(self.eph.radius[T], T)
+            d = float(np.hypot(*(p - P[T])))
+            self.cam.frame([p, imp, P[T]], margin=0.12, min_half=max(0.6 * d, 0.75 * H))
+        elif self.play_seg == len(self.segments) - 1 and len(self.segments) > 1 and self.flight_focus >= 0:
             # The encounter: zoom in on the target and the shot.
             pred = self.flight_pred
             p = pred.position(self.flight_t) + self.shot_shift(self.flight_t)
@@ -790,6 +931,42 @@ class PlayScene(Scene):
         self.app.sounds.play(f"chime{min(k, 11)}")
         self.cam.punch(0.04 + 0.02 * min(k, 4))
         self.cam.shake = max(self.cam.shake, ui.px(2 + min(k, 4)))
+
+    def _can_cancel(self) -> bool:
+        """A shot can be called back until it lands (or while it is still
+        being sized up on the launch pad)."""
+        return (not self.paused and not self.help_open
+                and (self.state == "flight" or (self.state == "aim" and self.fire_pending)))
+
+    def cancel_shot(self):
+        """Abort the shot in flight: nothing it would have done happens, and
+        you get the shot (and its energy) back."""
+        if self.state == "aim" and self.fire_pending:
+            self.fire_pending = False
+            self.calib = None
+            self._toast("Launch cancelled.", 2)
+            return
+        if self.state != "flight":
+            return
+        self.shots_left += 1
+        self.shots_fired -= 1
+        self.energy_spent -= getattr(self, "shot_energy", 0.0)
+        self.shot_energy = 0.0
+        self.flight_tricks, self.shot_tricks = [], []
+        self.trick_chain = self.trick_points = 0
+        self.callouts = []
+        self.braced = False
+        self.brace = 0.0
+        self.brace_age = 0.0
+        self.pull_mask = None
+        self.pull_dom = -1
+        self.obstacle_events = []
+        self._pull_q = 0.0
+        self.slowmo = 0.0
+        self.fx = [f for f in self.fx if not isinstance(f, FloatText)]
+        self.app.sounds.play("thud")
+        self._back_to_aim()
+        self._toast("Shot cancelled - you have it back.", 2.5)
 
     def skip_flight(self):
         if self.state == "flight":
@@ -850,10 +1027,16 @@ class PlayScene(Scene):
             title = "SWALLOWED"
             where = pred.swallow_pos.copy()
             ui = self.app.ui
-            self.fx.append(Shockwave(lambda q=where: q, (190, 120, 255), ui.px(140), 0.7))
-            self.effects.append((Explosion(ui, (160, 90, 255), "small", seed=self.shots_fired + 3),
+            col = OBSTACLE_COLORS[o.kind]
+            self.fx.append(Shockwave(lambda q=where: q, col, ui.px(260), 0.9, 4))
+            self.fx.append(Shockwave(lambda q=where: q, (255, 255, 255), ui.px(120), 0.45))
+            self.effects.append((Explosion(ui, col, "medium", seed=self.shots_fired + 3),
                                  lambda q=where: q))
-            self.cam.shake = max(self.cam.shake, ui.px(5))
+            self.fx.append(FloatText("SWALLOWED", lambda q=where: q, col, "big", 2.2, 90))
+            self.cam.shake = max(self.cam.shake, ui.px(12))
+            self.cam.punch(0.15)
+            self.flash = max(self.flash, 0.35)
+            self.app.sounds.play("boom")
         elif hit and b == SUN:
             summary.append(("Plunged into the Sun.", WARN))
             title = "BURNED UP"
@@ -957,9 +1140,10 @@ class PlayScene(Scene):
                              "t_end": t_out, "t0": pred.params.t0})
         self.hit_target = events.get(T) == "damaged"
         self._bank_tricks(events.get(T) in ("damaged", "destroyed", "knocked", "unbound"), bool(win_kind))
-        if not win_kind and not self.hit_target:
-            # A clean miss only counts a quarter of its energy against the score.
-            self.energy_spent -= (1.0 - MISS_ENERGY_SHARE) * getattr(self, "shot_energy", 0.0)
+        if not win_kind:
+            # A clean miss is free; a softening-up hit counts half its energy.
+            share = HIT_ENERGY_SHARE if self.hit_target else MISS_ENERGY_SHARE
+            self.energy_spent -= (1.0 - share) * getattr(self, "shot_energy", 0.0)
         self.outcome_win = bool(win_kind)
         self.world_changed = changed
         self.last_launch = pred.params.t0
@@ -1129,7 +1313,9 @@ class PlayScene(Scene):
         eph.destroy(b)
 
     def _win(self, pred, kind):
-        base = level_score(self.U0, self.energy_spent)
+        eff = efficiency_points(self.U0, self.energy_spent)
+        spare = self.shots_left * SPARE_SHOT_POINTS
+        base = level_score(self.U0, self.energy_spent) + spare        # win + efficiency + spare shots
         style = self.style_total
         lv = self.level
         mult, bonus = 1.0, 1.0
@@ -1152,6 +1338,7 @@ class PlayScene(Scene):
         hit = pred.kind == "hit"
         self.result = {"win": True, "score": score, "stars": stars_for(lv, score), "new_best": new_best,
                        "base": base, "style": style, "mult": mult, "bonus": bonus,
+                       "eff": eff, "spare": spare, "spare_n": self.shots_left,
                        "mass": pred.params.mass, "speed": pred.params.speed,
                        "v_imp": pred.v_imp if hit else 0.0, "direct": hit and pred.direct,
                        "flight": (pred.t_hit if hit else pred.t_play_end) - pred.params.t0,
@@ -1405,7 +1592,8 @@ class PlayScene(Scene):
                 elif self.state == "result" and self.endless is not None:
                     if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE) and self.result["win"]:
                         self._next_sector()
-                    elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE, pygame.K_r):
+                    elif (not self.result["win"]           # R after a cleared sector must not end the run
+                          and ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE, pygame.K_r)):
                         app.play_endless()
                     elif ev.key == pygame.K_ESCAPE:
                         app.show_levels()
@@ -1434,6 +1622,8 @@ class PlayScene(Scene):
                     self.focus.begin()
             return
         if self.btn_menu.handle(ev, app) or self.btn_help.handle(ev, app):
+            return
+        if self._can_cancel() and self.btn_cancel.handle(ev, app):
             return
         if ev.type == pygame.KEYDOWN:
             self._key(ev)
@@ -1469,6 +1659,8 @@ class PlayScene(Scene):
                 self.cam.frame([self.site], min_half=5e9)
         elif k == pygame.K_3 and self.eph.alive[self.T]:
             self.view_body(self.T, 3 * hitbox_radius(self.eph.radius[self.T], self.T))
+        elif k in (pygame.K_c, pygame.K_BACKSPACE) and self._can_cancel():
+            self.cancel_shot()
         elif self.state in ("flight", "knockout"):
             if k in (pygame.K_s, pygame.K_RETURN, pygame.K_KP_ENTER):
                 self.skip_flight()
@@ -1482,9 +1674,6 @@ class PlayScene(Scene):
                 self.start_placing()
             elif k == pygame.K_e:
                 self.use_earth()
-            elif k == pygame.K_TAB:
-                self.focus = self.f_speed
-                self.f_speed.begin()
             elif k == pygame.K_LEFTBRACKET:
                 self._shift_date(-(30 if mods & pygame.KMOD_SHIFT else 1) * DAY)
             elif k == pygame.K_RIGHTBRACKET:
@@ -1517,7 +1706,7 @@ class PlayScene(Scene):
         cam = self.cam
         sling = getattr(self, "sling", None)
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.state == "aim" \
-                and not self.fire_pending:
+                and not self.fire_pending and not self.placing:      # placing: the click puts the station down
             self.sling = ev.pos
             self.sling_pos = ev.pos
             return
@@ -1574,14 +1763,23 @@ class PlayScene(Scene):
             # 0.3x, easing back to full speed over the last second (no sudden snap).
             f = min(1.0, max(0.0, self.slowmo) / 1.0)
             dt *= 1.0 - 0.7 * f * f * (3 - 2 * f)
+        cam_dt = dt
+        if self.state == "flight" and self.braced and not self.paused:
+            # Pre-impact slow motion: everything in the world slows down (the
+            # shot, sparks, rings, callouts' anchors, pulses); the camera keeps
+            # real time so it can push in.
+            self.brace_age += real_dt
+            self.brace = min(1.0, self.brace + real_dt * 4.0)
+            dt *= self._brace_scale()
+        self.clock += dt
         for f in self.fx:
             f.update(dt)
         self.fx = [f for f in self.fx if not f.done]
         if self.tutorial is not None:
             self.tutorial.update()
         if self.state != "knockout":
-            encounter = (self.state == "flight" and len(getattr(self, "segments", [])) > 1
-                         and self.play_seg == len(self.segments) - 1)
+            encounter = (self.state == "flight" and (self.braced or (
+                len(getattr(self, "segments", [])) > 1 and self.play_seg == len(self.segments) - 1)))
             goal_rate = 9.0 if encounter else 4.0 if self.state == "flight" else 6.0
         else:
             # Pull back quickly to show the whole scene, then follow gently.
@@ -1589,7 +1787,9 @@ class PlayScene(Scene):
         # Blend the follow speed too, so switching states doesn't jerk the camera.
         rate = getattr(self, "_cam_rate", goal_rate)
         self._cam_rate = rate + (goal_rate - rate) * (1 - math.exp(-4.0 * real_dt))
-        self.cam.update(dt, self._cam_rate)
+        if self.state == "flight" and self._pull_q > 0.15:
+            self.cam.shake = max(self.cam.shake, self.app.ui.px(4) * self._pull_q)
+        self.cam.update(cam_dt, self._cam_rate)
         for ex, _ in self.effects:
             ex.update(dt)
         self.effects = [(e, a) for e, a in self.effects if not e.done]
@@ -1709,6 +1909,7 @@ class PlayScene(Scene):
         surf.set_clip(self.cam.rect)
         self._draw_target_damage(surf, scr)
         self._draw_zones(surf)
+        self._draw_field_grid(surf)
         self._draw_obstacles(surf)
         self._draw_debris(surf)
         if self.knock is not None:
@@ -1731,7 +1932,7 @@ class PlayScene(Scene):
             self.banner.draw(surf, ui, (self.cam.rect.centerx, self.cam.rect.y + ui.px(90)))
         surf.set_clip(clip)
         if self.brace > 0.01:
-            ui.veil(surf, (0, 0, 0, int(110 * self.brace)))
+            self._draw_brace(surf)
         self._draw_callouts(surf)
         if self.endless is not None and self.state != "result":
             m = pygame.Rect(0, 0, ui.px(170), ui.px(24))
@@ -1746,6 +1947,9 @@ class PlayScene(Scene):
 
         if self.state == "aim":
             self._draw_bottom_panel(surf)
+        if self._can_cancel():
+            self.btn_cancel.label = "CANCEL SHOT" if self.state == "flight" else "CANCEL LAUNCH"
+            self.btn_cancel.draw(surf, ui)
 
         text, until = self.toast
         if text and time.monotonic() < until:
@@ -1762,6 +1966,43 @@ class PlayScene(Scene):
 
         if self.help_open:
             self._draw_help_overlay(surf)
+
+    def _draw_brace(self, surf):
+        """The slow-motion look: a vignette closing in on the shot and its
+        target (they stay bright, the rest of the sky sinks into shadow) and
+        cinema bars sliding in."""
+        ui, cam = self.app.ui, self.cam
+        if self.state == "flight" and self.eph.alive[self.T]:
+            pred, t = self.flight_pred, self.flight_t
+            p = cam.to_screen(pred.position(t) + self.shot_shift(t))
+            P = self.eph.positions(t)
+            off = self.flight_offsets()
+            g = cam.to_screen(P[self.T] + (off[self.T] if off is not None else 0.0))
+            self._brace_focus = (float(p[0] + g[0]) / 2, float(p[1] + g[1]) / 2)
+        e = self.brace * self.brace * (3 - 2 * self.brace)
+        draw_vignette(surf, self._brace_focus or cam.rect.center, 0.92 * e)
+        bar = int(cam.rect.h * 0.075 * e)
+        if bar > 0:
+            surf.fill((0, 0, 0), pygame.Rect(cam.rect.x, cam.rect.y, cam.rect.w, bar))
+            surf.fill((0, 0, 0), pygame.Rect(cam.rect.x, cam.rect.bottom - bar, cam.rect.w, bar))
+
+    def _draw_impact_mark(self, surf):
+        """While bracing: a lock-on reticle on the spot the shot will strike,
+        closing in as the shot arrives."""
+        pred, ui = self.flight_pred, self.app.ui
+        imp = self.cam.to_screen(pred.position(pred.t_hit) + self.shot_shift(pred.t_hit))
+        span = max(pred.t_hit - self.brace_t0, 1.0)
+        left = min(1.0, max(0.0, (pred.t_hit - self.flight_t) / span))   # 1 at the start .. 0 at impact
+        a = min(1.0, self.brace * 1.5)
+        col = lerp_color(BG, lerp_color(GOLD, (255, 90, 60), 1 - left), a)
+        r = ui.px(14) + int(ui.px(70) * left)
+        x, y = int(imp[0]), int(imp[1])
+        spin = self.clock * 2.5
+        rect = pygame.Rect(x - r, y - r, 2 * r, 2 * r)
+        for k in range(4):                                   # four brackets turning in
+            a0 = spin + k * math.pi / 2
+            pygame.draw.arc(surf, col, rect, a0, a0 + 0.7, max(2, ui.px(2)))
+        pygame.draw.circle(surf, col, (x, y), max(2, ui.px(3)))
 
     def _draw_obstacles(self, surf):
         """Endless mode: dark stars, repulsors, sentinels, twins and mines."""
@@ -1809,8 +2050,9 @@ class PlayScene(Scene):
                 blit_glow(surf, (x, y), _qpx(size * 0.5), lerp_color((0, 0, 0), col, 0.5))
                 pygame.draw.circle(surf, (235, 250, 255), (x, y), ui.px(4))
             else:
-                halo = min(ui.px(240), max(core * 3, ui.px(12)))
-                blit_glow(surf, (x, y), _qpx(halo), lerp_color((0, 0, 0), col, 0.55))
+                halo = min(ui.px(260), max(core * 4, ui.px(24)))
+                breathe = 0.85 + 0.15 * math.sin(now * 2.4 + i)
+                blit_glow(surf, (x, y), _qpx(halo), lerp_color((0, 0, 0), col, 0.7 * breathe))
                 pygame.draw.circle(surf, (0, 0, 0), (x, y), core)
                 ring = core + max(1, ui.px(2))
                 pygame.draw.circle(surf, col, (x, y), ring, max(1, ui.px(2)))
@@ -1831,6 +2073,111 @@ class PlayScene(Scene):
             if self.state == "aim" and tag not in labelled:
                 labelled.add(tag)
                 ui.blit(surf, OBSTACLE_INFO[o.kind][0], (x, y + core + ui.px(8)), "tiny", col, True, "midtop")
+
+    def _draw_field_grid(self, surf):
+        """Endless mode: a faint grid of space, dented by each obstacle in
+        proportion to its real strength.  The dent's size is GM / v^2 - the
+        length scale over which it bends a shot arriving at speed v - so a
+        dark star dimples it deeply, a mine barely, and a repulsor bulges
+        it outward."""
+        fld = getattr(self.eph, "obstacles", None)
+        if fld is None or not fld.n:
+            return
+        ui, cam = self.app.ui, self.cam
+        v_ref, H = self._obstacle_ref()
+        if H * cam.scale < ui.px(8):
+            return                                             # too far out to see the dents
+        t = self.world_t
+        O = fld.positions(self.eph.positions(t), t)           # (n, 2)
+        # World spacing: H times a power of two, about 40 px on screen.
+        sp = H * 2.0 ** round(math.log2(ui.px(40) / (H * cam.scale)))
+        rect = cam.rect
+        w0 = cam.to_world(rect.left, rect.bottom)
+        w1 = cam.to_world(rect.right, rect.top)
+        gx = np.arange(math.floor(w0[0] / sp), math.ceil(w1[0] / sp) + 1) * sp
+        gy = np.arange(math.floor(w0[1] / sp), math.ceil(w1[1] / sp) + 1) * sp
+        if len(gx) * len(gy) > 9000:
+            return
+        fine = sp / 5.0
+        L = fld.gm / (v_ref * v_ref)                          # signed dent sizes [m]
+        cap = 0.55 * H                                        # deepest dent drawn (keeps lines from crossing)
+        smooth = 0.6 * H
+
+        def bend(W):
+            disp = np.zeros_like(W)
+            for i in range(fld.n):
+                rv = W - O[i]
+                r = np.hypot(rv[..., 0], rv[..., 1])[..., None]
+                m = L[i] * H / (r + H) * (r * r / (r * r + smooth * smooth))
+                disp -= rv / np.maximum(r, 1.0) * m           # in toward a pull, out from a push
+            n = np.hypot(disp[..., 0], disp[..., 1])[..., None]
+            return W + disp * (cap * np.tanh(n / cap) / np.maximum(n, 1e-9))   # soft cap
+
+        reach = 4.0 * H                                      # only the patch of space they warp
+
+        def near(W):
+            dd = W[:, None, :] - O[None, :, :]
+            return (np.einsum("knj,knj->kn", dd, dd) < reach * reach).any(axis=1)
+
+        col = lerp_color(BG, (120, 130, 215), 0.38)
+        xs = np.arange(w0[0], w1[0] + fine, fine)
+        ys = np.arange(w0[1], w1[1] + fine, fine)
+        lines = [np.stack([xs, np.full_like(xs, y)], axis=1) for y in gy]
+        lines += [np.stack([np.full_like(ys, x), ys], axis=1) for x in gx]
+        for W in lines:
+            keep = near(W)
+            if not keep.any():
+                continue
+            S = cam.to_screen(bend(W))
+            # Draw each stretch that lies inside the warped patch.
+            edges = np.flatnonzero(np.diff(np.concatenate([[0], keep.astype(int), [0]])))
+            for a, b in zip(edges[::2], edges[1::2]):
+                if b - a >= 2:
+                    pygame.draw.aalines(surf, col, False, S[a:b].tolist())
+
+    def _draw_obstacle_pull(self, surf, shot, t):
+        """While an obstacle grips the shot: a tether of light from the shot
+        to it, as bright as the pull (the real acceleration), sparks flowing
+        along it the way the force points, and an arrow showing the net push."""
+        fld = getattr(self.eph, "obstacles", None)
+        self._pull_q = 0.0
+        if fld is None or not fld.n:
+            return
+        ui, cam = self.app.ui, self.cam
+        v_ref, H = self._obstacle_ref()
+        O = fld.positions(self.eph.positions(t), t)
+        d = O - shot[None]
+        r2 = np.einsum("nj,nj->n", d, d) + fld.soft2
+        a = fld.gm / (r2 * np.sqrt(r2))                       # signed, per unit of d
+        acc = (a[:, None] * d).sum(axis=0)                    # net push of all obstacles [m/s^2]
+        q = np.abs(fld.gm) / r2 * H / (v_ref * v_ref)
+        s = np.clip(q / 0.6, 0.0, 1.0)
+        S = cam.to_screen(O)
+        p = cam.to_screen(shot)
+        for i in np.flatnonzero(s > 0.04):
+            col = OBSTACLE_COLORS[fld.items[i].kind]
+            c = lerp_color(BG, col, 0.25 + 0.75 * float(s[i]))
+            pygame.draw.line(surf, c, p, S[i], max(1, int(ui.px(1) + ui.px(3) * s[i])))
+            blit_glow(surf, (float(S[i][0]), float(S[i][1])), _qpx(ui.px(18) + ui.px(70) * s[i]),
+                      lerp_color((0, 0, 0), col, 0.6 * float(s[i])))
+            # Sparks run toward a dark star, away from a repulsor.
+            dirn = 1.0 if fld.gm[i] > 0 else -1.0
+            for k in range(4):
+                f = (dirn * self.clock * 1.6 + k / 4.0) % 1.0
+                x = p[0] + (S[i][0] - p[0]) * f
+                y = p[1] + (S[i][1] - p[1]) * f
+                pygame.draw.circle(surf, lerp_color(col, (255, 255, 255), 0.5), (x, y), max(1, ui.px(2)))
+        self._pull_q = float(s.max())
+        an = float(np.hypot(*acc))
+        if self._pull_q > 0.1 and an > 0:
+            u = np.array([acc[0], -acc[1]]) / an                 # screen y is down
+            ln = ui.px(18) + ui.px(46) * self._pull_q
+            tip = p + u * ln
+            col = (255, 235, 200)
+            pygame.draw.line(surf, col, p, tip, max(2, ui.px(2)))
+            side = np.array([-u[1], u[0]])
+            hd = ui.px(7)
+            pygame.draw.polygon(surf, col, [tip, tip - u * hd * 1.6 + side * hd, tip - u * hd * 1.6 - side * hd])
 
     @staticmethod
     def _obstacle_centre(fld, i, P):
@@ -1868,7 +2215,7 @@ class PlayScene(Scene):
             for kind in self.sector.kinds():
                 lines.append((f"{OBSTACLE_INFO[kind][0]}: {OBSTACLE_SHORT[kind]}", OBSTACLE_COLORS[kind]))
         elif self.state == "flight":
-            lines = [("Hold Space to speed up, S to skip.", FAINT)]
+            lines = [("Hold Space to speed up, S to skip, C to cancel.", FAINT)]
             if self.trick_chain:
                 lines.insert(0, (f"{self.trick_chain} trick{'s' if self.trick_chain != 1 else ''}:  "
                                  f"+{self.trick_points:,}  (scores if it hits)", GOLD))
@@ -1925,6 +2272,10 @@ class PlayScene(Scene):
                 blit_glow(surf, rect.center, ui.px(40), lerp_color((0, 0, 0), GOLD, 0.4 * self.score_kick))
             surf.blit(img, rect)
             self._score_pos = rect.center
+        else:
+            # Not shown yet (no points so far): where it will appear, so the
+            # first win's score gems fly into the counter, not a corner.
+            self._score_pos = (right - ui.px(50), y + ui.px(26 + 10))
 
         # Your shot.
        
@@ -2192,6 +2543,8 @@ class PlayScene(Scene):
         self._draw_path(surf, pred, upto=tt, shift_body=self.pull_dom)
         if self.state == "flight":
             self._draw_hot_cold(surf, pred, tt)
+            if self.braced:
+                self._draw_impact_mark(surf)
         if self.state == "flight" or pred.kind not in ("hit", "other"):
             # The shot: a comet whose tail is its last stretch of flight and
             # whose colour heats up with speed.
@@ -2203,6 +2556,8 @@ class PlayScene(Scene):
             i = min(len(ts_) - 1, max(0, int(np.searchsorted(ts_, tt))))
             v = float(np.hypot(*vs_[i]))
             heat = min(1.0, max(0.0, math.log(max(v, 1.0) / 15e3) / math.log(6.0)))
+            if self.state == "flight":
+                self._draw_obstacle_pull(surf, world[0], tt)
             draw_comet(surf, ui, pts, heat)
             x, y = int(pts[0][0]), int(pts[0][1])
             if self.state == "flight":
@@ -2241,7 +2596,7 @@ class PlayScene(Scene):
         r = max(ui.px(18), H * self.cam.scale)
         if r > 4000:
             return
-        pulse = 0.5 + 0.5 * math.sin(time.monotonic() * (4 + 10 * c))
+        pulse = 0.5 + 0.5 * math.sin(self.clock * (4 + 10 * c))     # game time: slows in slow motion
         for k in range(3):
             rr = int(r + ui.px(4 + 6 * k) * (1 + pulse * c))
             pygame.draw.circle(surf, lerp_color(BG, col, c * (1 - k / 3)), (int(g[0]), int(g[1])), rr,
@@ -2494,12 +2849,11 @@ class PlayScene(Scene):
             if res["new_best"]:
                 ui.blit(surf, "NEW BEST", (box.centerx, y - ui.px(8)), "small", GOOD, True, "midtop")
                 y += ui.px(14)
-            rows = [("Base (lightness of your shots)", f"{res['base']:,}"),
+            rows = [(f"{BODIES[self.T].name} beaten", f"+{WIN_POINTS:,}"),
+                    ("Efficiency (lighter, slower shots)", f"+{res['eff']:,}"),
+                    (f"Shots to spare ({res['spare_n']})", f"+{res['spare']:,}"),
                     ("Trick bonus", f"+{res['style']:,}"),
-                    ("Shots used", f"{res['shot']} of {SHOTS_PER_LEVEL}"),
                     (f"Winning shot, from {res['site']}", f"{fmt_mass(res['mass'])} at {fmt_speed(res['speed'])}"),
-                    ("Energy you spent (all shots)", fmt_energy(res["energy"])),
-                    (f"{BODIES[self.T].name} could take", fmt_energy(self.U0)),
                     ("Flight", fmt_span(res["flight"]))]
             if res["kind"] == "destroyed" and res["v_imp"] > 0:
                 rows.append(("Final blow", ("dead-on" if res["direct"] else "graze") +
@@ -2508,7 +2862,7 @@ class PlayScene(Scene):
                 if self._reveal(k) is None:
                     break
                 ui.blit(surf, a, (box.x + ui.px(32), y), "small", DIM)
-                ui.blit(surf, b, (box.right - ui.px(32), y), "small", GOLD if k == 1 else TEXT, anchor="topright")
+                ui.blit(surf, b, (box.right - ui.px(32), y), "small", GOLD if k < 4 else TEXT, anchor="topright")
                 y += ui.px(19)
             lv = self.level
             nxt = lv.stars[0] if res["stars"] < 2 else lv.stars[1] if res["stars"] < 3 else None
@@ -2542,7 +2896,7 @@ class PlayScene(Scene):
             y += ui.px(40)
             ui.blit(surf, f"+{self._count_up(res['score']):,} points", (box.centerx, y), "big", TEXT, True, "midtop")
             y += ui.px(52)
-            rows = [("Base (lightness of your shots)", f"{res['base']:,}"),
+            rows = [("Win + efficiency + spare shots", f"{res['base']:,}"),
                     ("Trick bonus", f"+{res['style']:,}"),
                     ("COMBO", f"x{res['mult']:g}"),
                     ("Sector bonus", f"+{15 * (self.sector.n - 1)}%"),

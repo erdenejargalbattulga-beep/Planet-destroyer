@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Tuple
 import numpy as np
 import pygame
 
-from ui import BG, UI, lerp_color
+from ui import BG, UI, fblits, lerp_color
 
 
 # =============================================================================
@@ -45,6 +45,36 @@ def glow(radius: int, color) -> pygame.Surface:
 def blit_glow(surf, center, radius, color):
     g = glow(radius, color)
     surf.blit(g, g.get_rect(center=(int(center[0]), int(center[1]))), special_flags=pygame.BLEND_RGB_ADD)
+
+
+_VIGNETTES: Dict[Tuple[int, int], pygame.Surface] = {}
+
+
+def draw_vignette(surf, center, strength: float):
+    """Darken the screen away from `center` (screen px), leaving a clear
+    middle: the slow-motion spotlight.  strength 0..1.  The mask is built once
+    per window size (twice the window, so it can be centred anywhere)."""
+    if strength <= 0.01:
+        return
+    w, h = surf.get_size()
+    mask = _VIGNETTES.get((w, h))
+    if mask is None:
+        _VIGNETTES.clear()
+        sw, sh = max(8, w // 4), max(8, h // 4)            # built small, smoothed up
+        ys, xs = np.mgrid[0:sh, 0:sw].astype(float)
+        d = np.hypot((xs + 0.5) / sw - 0.5, (ys + 0.5) / sh - 0.5) * 2.0   # 0 middle .. ~1.41 corner
+        d = d * np.hypot(w, h) / max(1, min(w, h)) / 1.25  # a round hole whatever the aspect
+        f = np.clip((d - 0.28) / 0.55, 0.0, 1.0)
+        alpha = (255 * (f * f * (3 - 2 * f))).astype(np.uint8)
+        small = pygame.Surface((sw, sh), pygame.SRCALPHA)
+        small.fill((0, 0, 0, 255))
+        pygame.surfarray.pixels_alpha(small)[:] = alpha.T
+        mask = pygame.transform.smoothscale(small, (2 * w, 2 * h))
+        _VIGNETTES[(w, h)] = mask
+    mask.set_alpha(int(255 * min(1.0, strength)))
+    cx = min(max(int(center[0]), 0), w)
+    cy = min(max(int(center[1]), 0), h)
+    surf.blit(mask, (cx - w, cy - h))
 
 
 # =============================================================================
@@ -325,16 +355,16 @@ class DebrisLook:
             gl = np.rint(heat[hot] * 6).astype(int)
             gr = (px[hot] * 3 + 4).astype(int)
             pos = np.rint(pts[hot] - gr[:, None]).astype(int).tolist()
-            surf.fblits([(self._glow(int(r), int(lv)), q) for r, lv, q in zip(gr, gl, pos)],
-                        pygame.BLEND_RGB_ADD)
+            fblits(surf, [(self._glow(int(r), int(lv)), q) for r, lv, q in zip(gr, gl, pos)],
+                   pygame.BLEND_RGB_ADD)
 
         # The rocks: tumbling sprites, all in one batch.
         ang = ((self.phase[idx] + self.spin[idx] * now) / (2 * math.pi) * self.N_ANGLES).astype(int) % self.N_ANGLES
         pos = np.rint(pts - (px + 1)[:, None]).astype(int).tolist()
         sprite, color = self._sprite, self.color
-        surf.fblits([(sprite(sh, p_, sd, a_, color, dm), q) for sh, p_, sd, a_, dm, q in
-                     zip(self.shape[idx].tolist(), px.tolist(), self.shade[idx].tolist(), ang.tolist(),
-                         dim.tolist(), pos)])
+        fblits(surf, [(sprite(sh, p_, sd, a_, color, dm), q) for sh, p_, sd, a_, dm, q in
+                      zip(self.shape[idx].tolist(), px.tolist(), self.shade[idx].tolist(), ang.tolist(),
+                          dim.tolist(), pos)])
 
         # Still-glowing cores on top: a bright ember dot that fades as it cools.
         core = np.flatnonzero(heat > 0.35)

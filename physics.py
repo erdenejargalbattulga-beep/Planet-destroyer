@@ -160,21 +160,32 @@ def slug_radius(mass: float) -> float:
     return (3.0 * max(mass, 1.0) / (4.0 * math.pi * rho)) ** (1.0 / 3.0)
 
 
+WIN_POINTS = 1000               # every win is worth this, however clumsy
+EFFICIENCY_POINTS = 1000        # ... plus up to about this for a light, economical shot
+EFFICIENCY_EXPONENT = 0.2       # gentle: 10x the energy only costs ~37% of the bonus
+SPARE_SHOT_POINTS = 150         # ... plus this for every shot you did not need
+
+
+def efficiency_points(U: float, energy_spent: float) -> int:
+    """The bonus for economy: EFFICIENCY_POINTS x (U / energy)^0.2."""
+    return int(round(EFFICIENCY_POINTS * (U / max(energy_spent, 1.0)) ** EFFICIENCY_EXPONENT))
+
+
 def shot_score(U: float, mass: float, speed: float) -> int:
-    """Points for destroying a body of binding energy U: 1000 (U / E_launch)^(1/3).
+    """Points for destroying a body of binding energy U with one shot.
 
     Launch speeds below SCORE_MIN_SPEED count as SCORE_MIN_SPEED, so a shot
     that is merely dropped does not score infinitely.
     """
     e_launch = 0.5 * max(mass, 1.0) * max(speed, SCORE_MIN_SPEED) ** 2
-    return int(round(1000.0 * (U / e_launch) ** (1.0 / 3.0)))
+    return WIN_POINTS + efficiency_points(U, e_launch)
 
 
 def level_score(U: float, energy_spent: float) -> int:
-    """Points for a win: 1000 x (target's binding energy / total launch
-    energy of every shot you fired)^(1/3).  Misses and softening-up shots
-    count, so careful, light shots pay."""
-    return int(round(1000.0 * (U / max(energy_spent, 1.0)) ** (1.0 / 3.0)))
+    """Points for a win (before spare shots and tricks): WIN_POINTS plus the
+    efficiency bonus.  Clean misses cost nothing; softening-up hits count
+    half (see levels.MISS_ENERGY_SHARE / HIT_ENERGY_SHARE)."""
+    return WIN_POINTS + efficiency_points(U, energy_spent)
 
 
 def collision_energy(m: float, M: float, v_rel: float) -> float:
@@ -547,8 +558,12 @@ OBSTACLE_SHORT = {
 class ObstacleField:
     """All the obstacles of one endless sector, anchored to the target."""
 
-    def __init__(self, target: int, items: List[Obstacle], t0: float):
+    def __init__(self, target: int, items: List[Obstacle], t0: float, v_ref: float = 0.0,
+                 h_ref: float = 0.0):
         self.target = target
+        # The arrival speed and hitbox size the strengths were set from (for
+        # showing how hard each one bends a passing shot; 0 if unknown).
+        self.v_ref, self.h_ref = float(v_ref), float(h_ref)
         self.parent = max(0, BODIES[target].parent)
         self.items = list(items)
         self.t0 = float(t0)

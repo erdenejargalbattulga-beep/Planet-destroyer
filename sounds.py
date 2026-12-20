@@ -101,8 +101,12 @@ class Sounds:
         n = int(sr * 0.7)                                 # multiplier slamming down
         x = sweep(90, 38, 0.7) * env(n, 0.001, 0.22) + 0.6 * rng.normal(0, 1, n) * env(n, 0.0005, 0.012)
         self.sounds["slam"] = make(x, 0.7)
-        n = int(sr * 0.8)                                 # the breath before impact
-        x = brown(n) * np.linspace(0, 1, n) ** 2 + 0.3 * sweep(200, 900, 0.8) * np.linspace(0, 1, n) ** 3
+        # The breath before impact: swells over the whole slow motion (1.6 s,
+        # PlayScene.BRACE_REAL) and cuts off just as the shot strikes.
+        n = int(sr * 1.6)
+        ramp = np.linspace(0, 1, n)
+        throb = 0.75 + 0.25 * np.sin(2 * np.pi * np.cumsum(np.linspace(2.0, 9.0, n)) / sr)   # quickening pulse
+        x = brown(n) * ramp ** 2 * throb + 0.3 * sweep(110, 820, 1.6) * ramp ** 3
         x[-int(sr * 0.03):] *= np.linspace(1, 0, int(sr * 0.03))
         self.sounds["whoosh"] = make(x, 0.45)
         n = int(sr * 0.35)                                # a gem landing in the score

@@ -44,8 +44,9 @@ from levels import LEVELS, MASS_RANGE, Level
 # Which kind of obstacle first shows up in which sector.
 UNLOCK = {"well": 1, "repulsor": 2, "sentinel": 3, "mine": 5, "twin": 7}
 # Targets in the order they join the pool (easier ones first).
-TARGET_ORDER = [0, 1, 8, 2, 3, 6, 7, 5, 4]          # indices into LEVELS
-VERIFY_SECONDS = 7.0                                 # per attempt
+TARGET_ORDER = list(range(len(LEVELS)))             # indices into LEVELS (already easiest first)
+VERIFY_SECONDS = 14.0                                # per attempt (Mercury's narrow way in needs ~11 s)
+GENERATE_BUDGET = 50.0                               # seconds before a sector is taken as it stands
 
 
 @dataclass
@@ -108,7 +109,7 @@ def _baseline(eph: Ephemeris, lv: Level, deadline: float):
 def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: float,
            approach: np.ndarray, strength: float) -> List[Obstacle]:
     """Lay out the obstacles of sector n (all distances in the target's frame)."""
-    theta = min(1.1, 0.35 + 0.06 * n) * strength      # bend at ~2 H, radians
+    theta = min(1.6, 0.75 + 0.09 * n) * strength      # bend at ~2 H, radians (40 deg+ from sector 1)
     gm0 = theta * H * v * v
     t_cross = H / v
     r_max = max(2.6 * H, min(8.0 * H, 0.55 * a_par))
@@ -143,13 +144,13 @@ def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: 
             core = rng.uniform(0.18, 0.3) * H
             c = place(core + 0.3 * H, near)
             if c is not None:
-                items.append(Obstacle("well", c[0], c[1], gm0 * rng.uniform(0.8, 1.3), core=core,
+                items.append(Obstacle("well", c[0], c[1], gm0 * rng.uniform(0.9, 1.4), core=core,
                                       soft=0.05 * H))
         elif kind == "repulsor":
             c = place(0.6 * H, near)
             if c is not None:
-                items.append(Obstacle("repulsor", c[0], c[1], -1.3 * gm0 * rng.uniform(0.8, 1.2),
-                                      soft=0.5 * H))
+                items.append(Obstacle("repulsor", c[0], c[1], -1.8 * gm0 * rng.uniform(0.85, 1.2),
+                                      soft=0.4 * H))
         elif kind == "sentinel":
             core = 0.2 * H
             rad = rng.uniform(1.6, 2.4) * H
@@ -177,7 +178,7 @@ def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: 
                 c = np.array([math.cos(ang), math.sin(ang)]) * d
                 if free(c, 0.15 * H):
                     spots.append((c, 0.15 * H))
-                    items.append(Obstacle("mine", c[0], c[1], 0.18 * gm0, core=0.11 * H, soft=0.03 * H))
+                    items.append(Obstacle("mine", c[0], c[1], 0.32 * gm0, core=0.11 * H, soft=0.03 * H))
 
     # 1. Block the natural approach.
     pool = unlocked(n)
@@ -215,13 +216,30 @@ def generate_sector(n: int, run_seed: int, max_attempts: int = 3) -> Sector:
     sector = None
     for attempt in range(max_attempts):
         items = _build(n, np.random.default_rng(layout_seed), T, H, v, a_par, approach, strength)
-        fld = ObstacleField(T, items, EPOCH_T)
+        fld = ObstacleField(T, items, EPOCH_T, v_ref=v, h_ref=H)
         sector = Sector(n, lv, li, fld, new_kinds, False, attempt)
         eph.obstacles = fld
         if verify(eph, lv):
             sector.verified = True
             break
-        strength *= 0.6
+        strength *= 0.7
+    if sector is not None and not sector.verified:
+        # Last resort: weakening only lowers the pull - the cores that swallow
+        # stay the same size and can still plug a narrow way in (Mercury).
+        # Clear the natural approach, the nearest obstacle first.
+        aim = approach * 2.8 * H
+        left = sorted(sector.field.items, key=lambda o: math.hypot(o.cx - aim[0], o.cy - aim[1]))
+        for k in range(4):
+            left = left[1:]
+            if not left or time.perf_counter() - start > GENERATE_BUDGET:
+                break
+            fld = ObstacleField(T, left, EPOCH_T, v_ref=v, h_ref=H)
+            eph.obstacles = fld
+            ok = verify(eph, lv)
+            # Unproven or not, the thinned-out field is the fairer one to play.
+            sector = Sector(n, lv, li, fld, new_kinds, ok, max_attempts + k)
+            if ok:
+                break
     eph.obstacles = None
     return sector
 

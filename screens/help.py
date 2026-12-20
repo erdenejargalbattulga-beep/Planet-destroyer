@@ -34,9 +34,7 @@ class HelpOverlay:
 
     def draw(self, surf):
         w, h = surf.get_size()
-        shade = pygame.Surface((w, h))
-        shade.fill((5, 7, 16))
-        surf.blit(shade, (0, 0))
+        surf.fill((5, 7, 16))                  # opaque backdrop (no new full-screen surface every frame)
 
         if self.image is None:
             self.app.ui.blit(surf, "Help picture not found: assets/how_to_play.png",
@@ -51,5 +49,3 @@ class HelpOverlay:
             self._scaled_for = (w, h)
         sw, sh = self._scaled.get_size()
         surf.blit(self._scaled, ((w - sw) // 2, (h - sh) // 2))
-
-    # ... the rest (handle and draw) stays exactly as before
