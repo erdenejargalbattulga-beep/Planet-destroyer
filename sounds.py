@@ -2,7 +2,7 @@
 """
 from __future__ import annotations
 
-
+import os
 import numpy as np
 import pygame
 
@@ -20,6 +20,7 @@ class Sounds:
         self.sounds = {}
         self.loop_channel = None
         self.loop_name = ""
+        self.music_channel = None
         try:
             if not pygame.mixer.get_init():
                 pygame.mixer.init(44100, -16, 2, 512)
@@ -153,3 +154,30 @@ class Sounds:
                 self.loop_channel.set_volume(min(1.0, volume))
         except Exception:
             self.loop_channel = None
+
+    
+    def music(self, volume: float) -> None:
+        """Streams the soundtrack and fades smoothly towards the given volume."""
+        try:
+            now = pygame.time.get_ticks() / 1000.0
+            if self.music_channel is None:
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "assets", "music.mp3")
+                self.music_channel = pygame.mixer.music
+                self.music_channel.load(path)
+                self.music_channel.play(loops=-1)
+                self.music_level, self.music_time = volume, now
+
+            FADE_SECONDS = 2.0      # bigger = slower fade
+            VOLUME_RANGE = 0.25     # your menu volume
+            step = min(now - self.music_time, 0.05) * VOLUME_RANGE / FADE_SECONDS
+            self.music_time = now
+            if self.music_level < volume:
+                self.music_level = min(volume, self.music_level + step)
+            else:
+                self.music_level = max(volume, self.music_level - step)
+            self.music_channel.set_volume(self.music_level if self.enabled else 0.0)
+        except Exception as exc:
+            if not getattr(self, "music_error", False):
+                print("MUSIC ERROR:", exc)
+                self.music_error = True

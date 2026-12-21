@@ -50,6 +50,7 @@ class App:
         self.ui = UI(self._fit_scale())
         self.save = SaveData()
         self.sounds = Sounds(self.save.sound)
+        self.sounds.music(0.25)
         self.world = WorldView(self)
         self.clock = pygame.time.Clock()
         self.running = True
@@ -184,6 +185,7 @@ class App:
             except Exception as exc:
                 self._report(exc)
             pygame.display.flip()
+            self.sounds.music(0.0 if isinstance(self.scene, PlayScene) else 0.25)
             frames += 1
             if max_frames and frames >= max_frames:
                 break
