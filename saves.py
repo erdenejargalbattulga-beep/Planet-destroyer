@@ -207,6 +207,12 @@ class SaveData:
 
         return False
 
+    def delete_profile(self, profile_id):
+        self.profiles = [p for p in self.profiles if p["id"] != profile_id]
+        if self.active_profile_id == profile_id:
+            self.active_profile_id = self.profiles[0]["id"] if self.profiles else None
+        self.save()
+
     # -----------------------------------------------------------
     # Scores and stars
     # -----------------------------------------------------------

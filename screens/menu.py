@@ -7,6 +7,7 @@ If ffmpeg is missing the menu still shows animated stars:
 """
 from __future__ import annotations
 
+import random
 import atexit
 import math
 import os
@@ -361,13 +362,20 @@ class MenuButton:
             pygame.draw.lines(surf, tint, False, [(cx - k, cy - k), (cx, cy), (cx - k, cy + k)],
                               max(2, ui.px(2)))
 
-# This Is For Title Screen
 
+SPLASHES = [
+    "Now with real gravity!", "Don't hit Earth!", "Mind the Sun!",
+    "Newton approves!", "Pluto is a planet!", "Not to scale!",
+    "Light and slow scores more!", "Try endless mode!", "Houston, we have a problem!",
+    "Five shots only!", "Made with Python!", "The Milky Way is a barred spiral.", "So Sigma"
+]
+# This Is For Title Screen
 class TitleScene(Scene):
     def __init__(self, app):
         super().__init__(app)
         self.bg = get_background()
         self.age = 0.0
+        self.splash = random.choice(SPLASHES)
         self.focus = 0
         self.buttons = [
          MenuButton("CONTINUE", lambda: app.show_profiles(), primary=True),
@@ -447,6 +455,19 @@ class TitleScene(Scene):
 
         spaced(ui, surf, "Real Orbits. Real Gravity. Destroy The Solar System",
                (x, line_y + ui.px(16)), "small", DIM, False, 3)
+        beat = 0.5 + 0.5 * math.sin(self.age * 3.0)
+        col = tuple(int(c + (255 - c) * 0.5 * beat) for c in (150, 214, 255))
+        txt = ui.text(self.splash, "h2", col, True)
+        tw, th = txt.get_size()
+        glow = pygame.transform.smoothscale(
+            pygame.transform.smoothscale(txt, (max(1, tw // 4), max(1, th // 4))), (tw, th))
+        glow.set_alpha(150)
+        tag = pygame.Surface((tw, th), pygame.SRCALPHA)
+        tag.blit(glow, (0, 0))
+        tag.blit(txt, (0, 0))
+        tag = pygame.transform.rotozoom(tag, 12, 1.0 + 0.04 * beat)
+        surf.blit(tag, tag.get_rect(center=(x + lw + ui.px(14) + tag.get_width() // 2,
+                                            line_y - ui.px(34))))
         for b in self.buttons:
             b.draw(surf, ui)
 
@@ -483,28 +504,19 @@ class ProfileSelectScene(Scene):
     def layout(self):
         ui = self.app.ui
         r = self.app.screen.get_rect()
-
-        self.back.rect = pygame.Rect(
-            ui.px(24), ui.px(24), ui.px(120), ui.px(40)
-        )
-
-        profiles = self.app.save.profiles
-
-        top = ui.px(160)
-        bottom = r.h - ui.px(100)
-        row_h = ui.px(78)
-
-        self.visible_count = max(
-            1, (bottom - top) // row_h
-        )
-
-        max_scroll = max(0, len(profiles) - self.visible_count)
-        self.scroll = max(0, min(self.scroll, max_scroll))
-
         self.rows = []
 
-        bw = min(ui.px(620), r.w - ui.px(100))
+        self.back.rect = pygame.Rect(ui.px(24), ui.px(24), ui.px(120), ui.px(40))
+        profiles = self.app.save.profiles
+        top = ui.px(160)
+        row_h = ui.px(105)
+        bw = ui.px(520)
         bx = r.centerx - bw // 2
+        self.visible_count = max(1, (r.bottom - ui.px(110)))
+
+        del_w = ui.px(50)
+        gap = ui.px(10)
+        cont_w = bw - del_w - gap
 
         for i, profile in enumerate(profiles):
             visible_i = i - self.scroll
@@ -519,12 +531,20 @@ class ProfileSelectScene(Scene):
                 lambda pid=profile["id"]: self.app.continue_profile(pid),
                 primary=(profile["id"] == self.app.save.active_profile_id)
             )
+            button.rect = pygame.Rect(bx, y, cont_w, ui.px(50))
 
-            button.rect = pygame.Rect(
-                bx, y, bw, ui.px(50)
+            del_button = MenuButton(
+                "X",
+                lambda pid=profile["id"]: self.delete_profile(pid)
             )
+            del_button.rect = pygame.Rect(bx + cont_w + gap, y, del_w, ui.px(50))
 
-            self.rows.append((button, profile, y))
+            self.rows.append((button, del_button, profile, y))
+
+    def delete_profile(self, pid):
+        self.app.save.delete_profile(pid)  # Make sure this method exists in your save file (see Step 2)
+        self.scroll = max(0, min(self.scroll, len(self.app.save.profiles) - self.visible_count))
+        self.layout()
 
     def handle(self, ev):
         if self.back.handle(ev, self.app):
@@ -536,11 +556,14 @@ class ProfileSelectScene(Scene):
             return
 
         if ev.type == pygame.MOUSEMOTION:
-            for button, profile, y in self.rows:
+            for button, del_button, profile, y in self.rows:
                 button.target = button.rect.collidepoint(ev.pos)
+                del_button.target = del_button.rect.collidepoint(ev.pos)
 
-        for button, profile, y in self.rows:
+        for button, del_button, profile, y in self.rows:
             if button.handle(ev, self.app):
+                return
+            if del_button.handle(ev, self.app):
                 return
 
         if ev.type == pygame.KEYDOWN:
@@ -550,8 +573,9 @@ class ProfileSelectScene(Scene):
     def update(self, dt):
         self.bg.update(dt)
 
-        for button, profile, y in self.rows:
+        for button, del_button, profile, y in self.rows:
             button.update(dt)
+            del_button.update(dt)
 
     def draw(self, surf):
         ui = self.app.ui
@@ -574,15 +598,16 @@ class ProfileSelectScene(Scene):
                 "body", DIM, anchor="center"
             )
 
-        for button, profile, y in self.rows:
+        for button, del_button, profile, y in self.rows:
             button.draw(surf, ui)
+            del_button.draw(surf, ui)
 
             stars = self.app.save.profile_total_stars(profile)
             score = self.app.save.profile_best_score(profile)
 
             ui.blit(
                 surf,
-                f"{stars} / {3 * len(LEVELS)} stars     Best score: {score:,}",
+                f"{stars} / {3 * len(LEVELS)} stars    Best score: {score:,}",
                 (button.rect.x + ui.px(16), y + ui.px(65)),
                 "tiny", DIM
             )
@@ -596,7 +621,6 @@ class ProfileSelectScene(Scene):
             )
 
         self.back.draw(surf, ui)
-
 
 
 class NewPlayerScene(Scene):
@@ -727,6 +751,13 @@ class NewPlayerScene(Scene):
             (self.input_rect.centerx, self.input_rect.centery),
             "body", name_color, anchor="center"
         )
+
+        text_rect = ui.blit(surf, shown_name, (self.input_rect.centerx, self.input_rect.centery), "body", name_color, anchor="center")
+        if (pygame.time.get_ticks() % 1000) < 500:
+            cursor_x = (text_rect.right + ui.px(3)) if self.name else(text_rect.left - ui.px(4))
+            cursor_h = ui.px(22)
+            cursor_y = self.input_rect.centery - cursor_h // 2
+            pygame.draw.rect(surf, ACCENT, (cursor_x, cursor_y, ui.px(2), cursor_h))
 
         if self.error:
             ui.blit(

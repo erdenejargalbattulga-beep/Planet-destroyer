@@ -223,7 +223,8 @@ class PlayScene(Scene):
         self.dmg_dir: Dict[int, Tuple[float, float]] = {}   # impact side, screen coords
         self.assists: List[Tuple[float, int]] = []          # (time, body) gravity assists
         self.sling_pos = None
-        self.tutorial = None                  # simple mode: no step-by-step text
+        self.tutorial = None   
+        self.ff_used = 0.0               # simple mode: no step-by-step text
         if self.sector is not None:
             self._sector_intro()
             endless.prepare(endless.n + 1)    # build the next sector while this one is played
@@ -859,6 +860,8 @@ class PlayScene(Scene):
     def _flight_update(self, dt):
         keys = pygame.key.get_pressed()
         mult = 4.0 if (keys[pygame.K_SPACE] or keys[pygame.K_RSHIFT] or keys[pygame.K_LSHIFT]) else 1.0
+        if mult > 1.0:
+            self.ff_used += dt
         # The breath before impact: the last moments before a hit on the
         # target go into slow motion (update() slows dt via _brace_scale), the
         # camera pushes in, the edges darken and it goes quiet - then BOOM.
@@ -1961,11 +1964,59 @@ class PlayScene(Scene):
             self._draw_result(surf)
         for f in self.ui_fx:
             f.draw(surf, ui)
+        self._draw_ff_hint(surf)
+        self._draw_skip_hint(surf)
         if self.paused:
             self._draw_pause(surf)
 
         if self.help_open:
             self._draw_help_overlay(surf)
+
+    def _draw_ff_hint(self, surf):
+        """Tutorial: point at SPACE on the first shot until the player has used it."""
+        if not (self.state == "flight" and self.endless is None and self.level_index == 0
+                and self.shots_fired == 1 and self.ff_used < 1.0 and not self.paused
+                and not self.app.save.moon_tutorial_completed):
+            return
+        ui = self.app.ui
+        t = time.monotonic()
+        cx = self.cam.rect.centerx
+        rad = ui.px(10)
+        key = pygame.Rect(0, 0, ui.px(260), ui.px(54))
+        key.midbottom = (cx, self.bottom.top - ui.px(24))
+        pygame.draw.rect(surf, (70, 84, 130), key.move(0, ui.px(6)), border_radius=rad)
+        cap = key.move(0, (int(t * 2) % 2) * ui.px(4))       # looks pressed every half second
+        pygame.draw.rect(surf, (28, 36, 70), cap, border_radius=rad)
+        pygame.draw.rect(surf, GOLD, cap, ui.px(3), border_radius=rad)
+        ui.blit(surf, "SPACE", cap.center, "h2", GOLD, True, "center")
+        tip = key.top - ui.px(10) + math.sin(t * 5) * ui.px(7)
+        pygame.draw.line(surf, GOLD, (cx, tip - ui.px(46)), (cx, tip - ui.px(12)), ui.px(8))
+        pygame.draw.polygon(surf, GOLD, [(cx, tip), (cx - ui.px(18), tip - ui.px(20)),
+                                         (cx + ui.px(18), tip - ui.px(20))])
+        ui.blit(surf, "HOLD TO FAST FORWARD", (cx, tip - ui.px(58)), "h2", GOLD, True, "midbottom")
+
+    def _draw_skip_hint(self, surf):
+        """Tutorial: point at S (skip the flight) on the first shot."""
+        if not (self.state == "flight" and self.endless is None and self.level_index == 0
+                and self.shots_fired == 2 and not self.paused
+                and not self.app.save.moon_tutorial_completed):
+            return
+        ui = self.app.ui
+        t = time.monotonic()
+        cx = self.cam.rect.centerx
+        rad = ui.px(10)
+        key = pygame.Rect(0, 0, ui.px(260), ui.px(54))
+        key.midbottom = (cx, self.bottom.top - ui.px(24))
+        pygame.draw.rect(surf, (70, 84, 130), key.move(0, ui.px(6)), border_radius=rad)
+        cap = key.move(0, (int(t * 2) % 2) * ui.px(4))       # looks pressed every half second
+        pygame.draw.rect(surf, (28, 36, 70), cap, border_radius=rad)
+        pygame.draw.rect(surf, GOLD, cap, ui.px(3), border_radius=rad)
+        ui.blit(surf, "S", cap.center, "h2", GOLD, True, "center")
+        tip = key.top - ui.px(10) + math.sin(t * 5) * ui.px(7)
+        pygame.draw.line(surf, GOLD, (cx, tip - ui.px(46)), (cx, tip - ui.px(12)), ui.px(8))
+        pygame.draw.polygon(surf, GOLD, [(cx, tip), (cx - ui.px(18), tip - ui.px(20)),
+                                                 (cx + ui.px(18), tip - ui.px(20))])
+        ui.blit(surf, "PRESS S TO SKIP", (cx, tip - ui.px(58)), "body", GOLD, True, "midbottom")
 
     def _draw_brace(self, surf):
         """The slow-motion look: a vignette closing in on the shot and its

@@ -39,10 +39,10 @@ LEVELS: List[Level] = [
                    "and hard to catch.", 16.0e3, 2.0 * YEAR, (1850, 2550)),
     Level(JUPITER, "The king: 10,000 times harder to break than Earth - but its gravity "
                    "pulls everything in at twice Earth's orbital speed.", 250.0e3, 6.0 * YEAR, (1625, 2225)),
+    Level(SATURN, "Light for its size - a gas giant you could float in water. "
+                      "Still a fortress.", 250.0e3, 10.0 * YEAR, (1600, 2175)),
     Level(URANUS, "An ice giant 19 AU away. A long trip unless you launch close.",
           250.0e3, 15.0 * YEAR, (1625, 2225)),
-    Level(SATURN, "Light for its size - a gas giant you could float in water. "
-                  "Still a fortress.", 250.0e3, 10.0 * YEAR, (1600, 2175)),
     Level(NEPTUNE, "The last giant, 30 AU out. Light takes four hours to get there.",
           250.0e3, 20.0 * YEAR, (1575, 2175)),
     Level(PLUTO, "A 1,200 km ball of ice 34 AU away. Easy to break - if you can "
