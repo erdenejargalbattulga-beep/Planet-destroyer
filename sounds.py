@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import json
 import random
 import os
 import numpy as np
@@ -11,6 +12,7 @@ import pygame
 # =============================================================================
 # Sound (synthesised, optional)
 # =============================================================================
+TARGET_DB = -21.0
 
 class Sounds:
     """A few procedurally generated effects.  Silently does nothing if the
@@ -19,6 +21,7 @@ class Sounds:
     def __init__(self, enabled: bool):
         self.enabled = enabled
         self.sounds = {}
+        self.gains = {}
         self.loop_channel = None
         self.loop_name = ""
         self.music_channel = None
@@ -27,6 +30,14 @@ class Sounds:
                 pygame.mixer.init(44100, -16, 2, 512)
             freq, size, channels = pygame.mixer.get_init()
             self._build(freq, size, channels)
+            try:
+                self._victory_sound()
+            except Exception:
+                pass
+            try:
+                self._measure_gains()
+            except Exception as ecx:
+                print("Could not level the music:", ecx)
         except Exception:
             self.sounds = {}
 
@@ -156,6 +167,45 @@ class Sounds:
         except Exception:
             self.loop_channel = None
 
+    def _measure_gains(self):
+        """Measure each track once (cached) so all of them play at the same loudness."""
+        folder = os.path.dirname(os.path.abspath(__file__))
+        files = [os.path.join(folder, "assets", "win.mp3")]
+        music = os.path.join(folder, "assets", "music")
+        if os.path.isdir(music):
+            files += [os.path.join(music, f) for f in sorted(os.listdir(music))
+                      if f.lower().endswith((".mp3", ".ogg", ".wav"))]
+        cache_dir = os.path.join(os.path.expanduser("~"), ".planet_breaker")
+        cache_file = os.path.join(cache_dir, "gains.json")
+        try:
+            with open(cache_file) as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+        changed = False
+        for path in files:
+            if not os.path.isfile(path):
+                continue
+            key = f"{os.path.basename(path)}:{os.path.getsize(path)}"
+            if key not in cache:
+                try:
+                    a = pygame.sndarray.array(pygame.mixer.Sound(path)).astype(np.float32)
+                    if a.max() > 2.0:
+                        a /= 32768.0
+                    db = 20 * np.log10(np.sqrt(np.mean(a * a)) + 1e-9)
+                    cache[key] = float(min(4.0, 10 ** ((TARGET_DB - db) / 20)))
+                except Exception:
+                    cache[key] = 1.0
+                changed = True
+            self.gains[path] = cache[key]
+        if changed:
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                with open(cache_file, "w") as f:
+                    json.dump(cache, f)
+            except Exception:
+                pass
+
     
     def music(self, volume: float) -> None:
         """Plays tracks from assets/music in random order, fading to the given volume."""
@@ -168,12 +218,14 @@ class Sounds:
                 self.tracks = [os.path.join(folder, f) for f in sorted(os.listdir(folder))
                                if f.lower().endswith((".mp3", ".ogg", ".wav"))]
                 self.last_track = None
+                self.music_gain = 1.0
                 self.music_channel = m
                 self.music_level, self.music_time = volume, now
 
             if self.tracks and not m.get_busy():        # nothing playing: pick the next song
                 choices = [t for t in self.tracks if t != self.last_track] or self.tracks
                 self.last_track = random.choice(choices)
+                self.music_gain = self.gains.get(self.last_track, 1.0)
                 m.load(self.last_track)
                 m.play()
 
@@ -185,8 +237,33 @@ class Sounds:
                 self.music_level = min(volume, self.music_level + step)
             else:
                 self.music_level = max(volume, self.music_level - step)
-            m.set_volume(self.music_level if self.enabled else 0.0)
+            m.set_volume(min(1.0, self.music_level * self.music_gain) if self.enabled else 0.0)
         except Exception as exc:
             if not getattr(self, "music_error", False):
                 print("MUSIC ERROR:", exc)
                 self.music_error = True
+
+    def _victory_sound(self):
+        """Load assets/win.mp3 once, ahead of time, so winning has no delay."""
+        if "victory" not in self.sounds:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "win.mp3")
+            self.win_path = path
+            self.sounds["victory"] = pygame.mixer.Sound(path)
+        return self.sounds["victory"]
+
+    def victory(self):
+        """Play the win soundtrack (or the built-in jingle if the file is missing)."""
+        if not self.enabled:
+            return
+        try:
+            self.victory_channel = self._victory_sound().play()
+            if self.victory_channel is not None:
+                self.victory_channel.set_volume(min(1.0, 0.4 * self.gains.get(self.win_path, 1.0)))         # 0 to 1: lower it if it is too loud
+        except Exception:
+            self.play("win")
+
+    def stop_victory(self):
+        ch = getattr(self, "victory_channel", None)
+        if ch is not None:
+            ch.fadeout(600)
+            self.victory_channel = None

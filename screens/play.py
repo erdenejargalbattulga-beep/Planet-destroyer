@@ -112,7 +112,7 @@ from screens.base import Scene
 
 OBSTACLE_COLORS = {"well": (255, 150, 70), "repulsor": (90, 220, 255), "sentinel": (255, 80, 90),
                    "twin": (190, 120, 255), "mine": (255, 200, 60)}
-
+CANCEL_WINDOW = 0.25     # cancel only during the first 25% of the flight (tutorial is exempt)
 
 def _qpx(r: float) -> int:
     """Glow radius rounded to a few sizes, so the glow cache stays small while zooming."""
@@ -181,6 +181,7 @@ class PlayScene(Scene):
 
         if level_index == 0 and endless is None and not app.save.moon_tutorial_completed:
             app.show_help()
+        self.is_tutorial = level_index == 0 and endless is None and not app.save.moon_tutorial_completed
         self.toast = ("", 0.0)
         self.world_t = self.t_launch
         self.overlay_buttons: List[Button] = []
@@ -225,6 +226,9 @@ class PlayScene(Scene):
         self.sling_pos = None
         self.tutorial = None   
         self.ff_used = 0.0               # simple mode: no step-by-step text
+        self.pan_used = False
+        self.miss_freeze = False
+        self.miss_done = False
         if self.sector is not None:
             self._sector_intro()
             endless.prepare(endless.n + 1)    # build the next sector while this one is played
@@ -857,7 +861,19 @@ class PlayScene(Scene):
                 out.append((float(ts_[i]), b))
         return sorted(out)
 
+    def _miss_should_freeze(self) -> bool:
+        """Tutorial only: the first shot has missed the target -> stop time once."""
+        pred = self.flight_pred
+        return (self.is_tutorial and not self.miss_done
+                and not (pred.kind == "hit" and pred.hit_body == self.T)
+                and self.flight_t >= getattr(pred, "t_closest", float("inf")))
+
     def _flight_update(self, dt):
+        if self.miss_freeze:
+            return                                   # time is stopped until the player chooses
+        if self._miss_should_freeze():
+            self.miss_freeze = self.miss_done = True
+            return
         keys = pygame.key.get_pressed()
         mult = 4.0 if (keys[pygame.K_SPACE] or keys[pygame.K_RSHIFT] or keys[pygame.K_LSHIFT]) else 1.0
         if mult > 1.0:
@@ -935,6 +951,7 @@ class PlayScene(Scene):
         self.cam.punch(0.04 + 0.02 * min(k, 4))
         self.cam.shake = max(self.cam.shake, ui.px(2 + min(k, 4)))
 
+
     def _can_cancel(self) -> bool:
         """A shot can be called back until it lands (or while it is still
         being sized up on the launch pad)."""
@@ -944,6 +961,7 @@ class PlayScene(Scene):
     def cancel_shot(self):
         """Abort the shot in flight: nothing it would have done happens, and
         you get the shot (and its energy) back."""
+        self.miss_freeze = False
         if self.state == "aim" and self.fire_pending:
             self.fire_pending = False
             self.calib = None
@@ -1368,7 +1386,7 @@ class PlayScene(Scene):
             self.result["how"] = sub
             self.banner = Banner(title, sub, GOLD, k["dur"])
             self._frame_knockout(snap=False)
-        self.app.sounds.play("win")
+        self.app.sounds.victory()
 
     def _outcome_update(self, dt):
         self.outcome_age += dt
@@ -1647,6 +1665,10 @@ class PlayScene(Scene):
     def _key(self, ev):
         k = ev.key
         mods = pygame.key.get_mods()
+        if self.miss_freeze and self.state == "flight" and k in (
+                pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_s):
+            self.miss_freeze = False                 # carry on watching the shot
+            return
         if k == pygame.K_ESCAPE:
             self.open_pause()
 
@@ -1738,6 +1760,7 @@ class PlayScene(Scene):
                 self.dragging = dx * dx + dy * dy > 25
             if self.dragging:
                 cam.pan(*ev.rel)
+                self.pan_used = True
         elif ev.type == pygame.MOUSEBUTTONUP and ev.button in (1, 2, 3) and self.drag_start is not None:
             if not self.dragging and ev.button == 1 and self.state == "aim":
                 w = cam.to_world(*ev.pos)
@@ -1964,8 +1987,12 @@ class PlayScene(Scene):
             self._draw_result(surf)
         for f in self.ui_fx:
             f.draw(surf, ui)
-        self._draw_ff_hint(surf)
-        self._draw_skip_hint(surf)
+        if self.miss_freeze and self.state == "flight":
+            self._draw_miss_hint(surf)
+        else:
+            self._draw_ff_hint(surf)
+            self._draw_skip_hint(surf)
+        self._draw_pan_hint(surf)
         if self.paused:
             self._draw_pause(surf)
 
@@ -2017,6 +2044,57 @@ class PlayScene(Scene):
         pygame.draw.polygon(surf, GOLD, [(cx, tip), (cx - ui.px(18), tip - ui.px(20)),
                                                  (cx + ui.px(18), tip - ui.px(20))])
         ui.blit(surf, "PRESS S TO SKIP", (cx, tip - ui.px(58)), "body", GOLD, True, "midbottom")
+
+    def _draw_pan_hint(self, surf):
+        """Tutorial: show that right-click + drag moves the map (before the first shot)."""
+        if not (self.state == "aim" and self.endless is None and self.level_index == 0
+                and self.shots_fired == 0 and not self.pan_used and not self.paused
+                and not self.app.save.moon_tutorial_completed):
+            return
+        ui = self.app.ui
+        t = time.monotonic()
+        cx, top = self.cam.rect.centerx, self.cam.rect.y + ui.px(110)
+        card = pygame.Rect(0, 0, ui.px(520), ui.px(170))
+        card.midtop = (cx, top)
+        ui.panel(surf, card, (20, 24, 44), 235)
+        # The mouse slides side to side, as if dragging.
+        mx = cx + math.sin(t * 2.0) * ui.px(36)
+        body = pygame.Rect(0, 0, ui.px(46), ui.px(70))
+        body.center = (int(mx), card.y + ui.px(58))
+        pygame.draw.rect(surf, (28, 36, 70), body, border_radius=ui.px(22))
+        glow = 0.5 + 0.5 * math.sin(t * 6.0)
+        right = tuple(int(g + (255 - g) * 0.5 * glow) for g in GOLD)
+        pygame.draw.rect(surf, right, pygame.Rect(body.centerx, body.top, body.w // 2, ui.px(30)),
+                         border_top_right_radius=ui.px(22))
+        pygame.draw.rect(surf, GOLD, body, ui.px(3), border_radius=ui.px(22))
+        pygame.draw.line(surf, GOLD, (body.centerx, body.top), (body.centerx, body.top + ui.px(30)), ui.px(3))
+        pygame.draw.line(surf, GOLD, (body.left, body.top + ui.px(30)), (body.right, body.top + ui.px(30)), ui.px(3))
+        for s in (-1, 1):                                      # arrows either side
+            x0 = cx + s * ui.px(110)
+            pygame.draw.polygon(surf, GOLD, [(x0 + s * ui.px(18), card.y + ui.px(58)),
+                                             (x0, card.y + ui.px(40)), (x0, card.y + ui.px(76))])
+        ui.blit(surf, "RIGHT-CLICK + DRAG TO MOVE THE MAP", (cx, card.bottom - ui.px(16)),
+                "h2", GOLD, True, "midbottom")
+
+    def _draw_miss_hint(self, surf):
+        """Tutorial: the shot missed and time is stopped -> point at CANCEL SHOT."""
+        ui = self.app.ui
+        t = time.monotonic()
+        b = self.btn_cancel.rect
+        cx = b.centerx
+        glow = 0.5 + 0.5 * math.sin(t * 6.0)
+        col = tuple(int(g + (255 - g) * 0.5 * glow) for g in GOLD)
+        pygame.draw.rect(surf, col, b.inflate(ui.px(18), ui.px(18)), ui.px(4),
+                         border_radius=ui.px(10))                       # glowing frame on the button
+        tip = b.top - ui.px(14) + math.sin(t * 5) * ui.px(7)
+        pygame.draw.line(surf, GOLD, (cx, tip - ui.px(46)), (cx, tip - ui.px(12)), ui.px(8))
+        pygame.draw.polygon(surf, GOLD, [(cx, tip), (cx - ui.px(18), tip - ui.px(20)),
+                                         (cx + ui.px(18), tip - ui.px(20))])
+        ui.blit(surf, "(or press SPACE to keep watching)", (cx, tip - ui.px(56)),
+                "small", DIM, False, "midbottom")
+        ui.blit(surf, "CANCEL THE SHOT TO GET IT BACK", (cx, tip - ui.px(78)),
+                "h2", GOLD, True, "midbottom")
+        ui.blit(surf, "YOU MISSED!", (cx, tip - ui.px(112)), "h1", (255, 110, 120), True, "midbottom")
 
     def _draw_brace(self, surf):
         """The slow-motion look: a vignette closing in on the shot and its
