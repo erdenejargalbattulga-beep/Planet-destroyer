@@ -3346,6 +3346,10 @@ class PlayScene(Scene):
             self.state = "result"
             self._layout_overlay()
 
+
+    def _is_tutorial(self):
+        return self.endless is None and self.level_index < 3   
+
     def _compute_step(self):
         """Background work for this frame, most urgent first.
 
@@ -3358,7 +3362,9 @@ class PlayScene(Scene):
         start = time.perf_counter()
         cur = self._params()
         if self.preview_job is None and not self._preview_current(self.preview_shown, cur):
-            self.preview_job = PreviewTrack(self.eph, self.T, cur, self.level.horizon, PREVIEW_FRACTION)
+            #self.preview_job = PreviewTrack(self.eph, self.T, cur, self.level.horizon, PREVIEW_FRACTION)
+            part = 1.5 if self._is_tutorial() else PREVIEW_FRACTION #heeereee
+            self.preview_job = PreviewTrack(self.eph, self.T, cur, self.level.horizon, part)
         if self.preview_job is not None:
             if self.preview_job.advance(COMPUTE_BUDGET):
                 self.preview_shown = self.preview_job
@@ -3483,7 +3489,8 @@ class PlayScene(Scene):
             shift = (c, s, pv.origin, origin)
         pts = self.cam.to_screen(pts_w)
         n = len(pts)
-        fade_from = 0.7
+        #fade_from = 0.7
+        fade_from = 1.01 #if self._is_tutorial() else 0.7     # full trajectory preview 
         chunk = max(2, n // 32)
         span = max(ts[-1] - ts[0], 1.0)
         for i in range(0, n - 1, chunk - 1):

@@ -107,7 +107,7 @@ ORBIT_OF_BODY = {MERCURY: 0, VENUS: 1, MARS: 3, JUPITER: 4, SATURN: 5,
 
 # Game rules layered on the physics.
 HITBOX_RADII = 60.0             # hitbox: at least 60 radii of the body ...
-HITBOX_ORBIT = 0.04             # ... or 4% of its orbit's size (not the Sun or Earth)
+HITBOX_ORBIT = 0.06             # ... or 4% of its orbit's size (not the Sun or Earth)
 BULLSEYE = 0.12                 # the inner 12% of the hitbox counts as dead-on
 OTHER_HITBOX = 15.0             # planets that are not the target: 15 radii
 SCORE_MIN_SPEED = 1.0e3         # launch speeds below this score as if they were this
