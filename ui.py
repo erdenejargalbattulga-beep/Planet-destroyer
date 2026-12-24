@@ -112,7 +112,10 @@ class UI:
         f = self.fonts.get(key)
         if f is None:
             pts = self.px(self.SIZES[size])
-            path = os.path.join(FONT_DIR, FONT_FILES[bool(bold)])
+            name = FONT_FILES[bool(bold)]
+            if size in ("h1", "big", "title"):      
+                name = "PixelifySans-Bold.ttf"
+            path = os.path.join(FONT_DIR, name)
             try:
                 f = pygame.font.Font(path, pts)              # the bundled Inter font
             except Exception:

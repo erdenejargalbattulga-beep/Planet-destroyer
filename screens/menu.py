@@ -948,7 +948,14 @@ class ScoreboardScene(Scene):
 
         self.back.draw(surf, ui)
 
-
+def draw_skull(surf, x, y, s):
+    white, dark = (255, 235, 235), (120, 15, 25)
+    pygame.draw.circle(surf, white, (x, y), s)                                   # голова
+    pygame.draw.rect(surf, white, (x - s * 0.6, y + s * 0.4, s * 1.2, s * 0.9))  # челюсть
+    for side in (-1, 1):
+        pygame.draw.circle(surf, dark, (x + side * s * 0.4, y), s * 0.3)         # глаза
+        pygame.draw.line(surf, dark, (x + side * s * 0.2, y + s * 0.8),
+                         (x + side * s * 0.2, y + s * 1.25), 2)                  # зубы
 class LevelSelectScene(Scene):
     def __init__(self, app):
         super().__init__(app)
@@ -1030,7 +1037,18 @@ class LevelSelectScene(Scene):
                     (rect.right - ui.px(16), rect.bottom - ui.px(24)), "small",
                     GOLD if best else FAINT, anchor="midright")
         self.back.draw(surf, ui)
-        self.endless.draw(surf, ui)
+
+        box = self.endless.rect
+        pulse = 0.5 + 0.5 * math.sin(pygame.time.get_ticks() / 250)
+        hover = box.collidepoint(pygame.mouse.get_pos())
+        fill = (215, 50, 60) if hover else (170, 30, 45)
+        edge = (255, int(80 + 110 * pulse), int(80 + 70 * pulse))   # мигающая рамка
+        pygame.draw.rect(surf, fill, box, border_radius=ui.px(8))
+        pygame.draw.rect(surf, edge, box, ui.px(3), border_radius=ui.px(8))
+        draw_skull(surf, box.x + ui.px(24), box.centery - ui.px(3), ui.px(10))
+        ui.blit(surf, "ENDLESS MODE  (E)", (box.centerx + ui.px(16), box.centery),
+                "body", TEXT, True, anchor="center")
+        
         eb = self.app.save.endless_best
         er = self.endless.rect
         ui.blit(surf, (f"best run: {eb['sectors']} sector{'s' if eb['sectors'] != 1 else ''}, {eb['score']:,} pts"

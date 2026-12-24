@@ -867,6 +867,10 @@ class PlayScene(Scene):
         return (self.is_tutorial and not self.miss_done
                 and not (pred.kind == "hit" and pred.hit_body == self.T)
                 and self.flight_t >= getattr(pred, "t_closest", float("inf")))
+    
+    AUTO_SPEED = 3.0      
+    START_SLOW = 1.0     
+    END_SLOW = 2.0 
 
     def _flight_update(self, dt):
         if self.miss_freeze:
@@ -875,9 +879,17 @@ class PlayScene(Scene):
             self.miss_freeze = self.miss_done = True
             return
         keys = pygame.key.get_pressed()
-        mult = 4.0 if (keys[pygame.K_SPACE] or keys[pygame.K_RSHIFT] or keys[pygame.K_LSHIFT]) else 1.0
-        if mult > 1.0:
+        boost = 2.0 if (keys[pygame.K_SPACE] or keys[pygame.K_RSHIFT] or keys[pygame.K_LSHIFT]) else 1.0
+        if boost > 1.0:
             self.ff_used += dt
+
+       
+        gone = sum(d for a, b, d in self.segments[:self.play_seg]) + self.play_age
+        left = sum(d for a, b, d in self.segments[self.play_seg:]) - self.play_age
+       
+        k = min((gone - self.START_SLOW) / 0.4, (left - self.END_SLOW) / 0.4)
+        k = max(0.0, min(1.0, k))
+        mult = (1.0 + (self.AUTO_SPEED - 1.0) * k) * boost
         # The breath before impact: the last moments before a hit on the
         # target go into slow motion (update() slows dt via _brace_scale), the
         # camera pushes in, the edges darken and it goes quiet - then BOOM.
