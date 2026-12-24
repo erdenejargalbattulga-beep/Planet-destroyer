@@ -120,6 +120,17 @@ def _qpx(r: float) -> int:
     step = 4 if r < 40 else 16
     return (r // step) * step
 
+ALIEN = [".....Y.....",
+         ".....G.....",
+         "...GGGGG...",
+         "..GGGGGGG..",
+         ".GGWWWWWGG.",
+         ".GGWWKKWGG.",
+         ".GGWWKKWGG.",
+         ".GGGGGGGGG.",
+         ".GGGKKKGGG.",
+         "..GGGGGGG..",
+         "..GG...GG.."]
 
 class PlayScene(Scene):
     """One Level: Choose A Launch Site, Aim By Hand, Fire, Learn From The Miss."""
@@ -228,6 +239,7 @@ class PlayScene(Scene):
         self.ff_used = 0.0               # simple mode: no step-by-step text
         self.pan_used = False
         self.miss_freeze = False
+        self.weak_hit = False
         self.miss_done = False
         if self.sector is not None:
             self._sector_intro()
@@ -242,6 +254,40 @@ class PlayScene(Scene):
         else:
             sub = f"{len(sec.field.items)} obstacles guard {name}. They bend your shot, not the planets."
         self.banner = Banner(f"SECTOR {sec.n}: {name.upper()}", sub, GOLD, 5.0)
+
+    def _weak_open(self):
+        return self.weak_hit and self.state == "outcome" and self.outcome_age > 1.5
+
+    def _draw_weak_popup(self, surf):
+        ui = self.app.ui
+        ui.veil(surf, (4, 6, 14, 150))
+        box = pygame.Rect(0, 0, ui.px(600), ui.px(230))
+        box.center = surf.get_rect().center
+        ui.panel(surf, box, PANEL, 250, None)
+        blink = int(time.monotonic() * 2) % 2
+        pygame.draw.rect(surf, GOLD if blink else (255, 110, 180), box, ui.px(4))
+
+        s = ui.px(11)                                    # размер одного "пикселя"
+        colors = {"G": GOOD, "W": (255, 255, 255), "K": (20, 20, 40), "Y": GOLD}
+        for row, line in enumerate(ALIEN):
+            for col, ch in enumerate(line):
+                if ch in colors:
+                    x = box.x + ui.px(24) + col * s
+                    y = box.y + ui.px(50) + row * s - blink * ui.px(4)
+                    pygame.draw.rect(surf, colors[ch], (x, y, s, s))
+
+        name = BODIES[self.T].name
+        if self.T == MOON:
+            name = "the Moon"
+        text = (f"You know, if you throw a speck of dust at {name}, it won't even feel it. "
+                f"{name[0].upper() + name[1:]} is MUCH bigger. "
+                "Maybe make your shot heavier? XoXo")
+        y = box.y + ui.px(30)
+        for line in ui.wrap(text, "h2", box.w - ui.px(190)):
+            ui.blit(surf, line, (box.x + ui.px(170), y), "h2", TEXT)
+            y += ui.px(28)
+        ui.blit(surf, "click or press any key", (box.right - ui.px(20), box.bottom - ui.px(16)),
+                "small", DIM, anchor="bottomright")
 
     # ----------------------------------------------------------- widgets
 
@@ -965,11 +1011,18 @@ class PlayScene(Scene):
 
 
     def _can_cancel(self) -> bool:
-        """A shot can be called back until it lands (or while it is still
-        being sized up on the launch pad)."""
-        return (not self.paused and not self.help_open
-                and (self.state == "flight" or (self.state == "aim" and self.fire_pending)))
-
+        if self.paused or self.help_open:
+            return False
+        if self.state == "aim":
+            return self.fire_pending
+        if self.state != "flight":
+            return False
+        if self.is_tutorial:          # в обучении можно всегда
+            return True
+        total = sum(d for a, b, d in self.segments)
+        gone = sum(d for a, b, d in self.segments[:self.play_seg]) + self.play_age
+        return gone <= total * CANCEL_WINDOW
+    
     def cancel_shot(self):
         """Abort the shot in flight: nothing it would have done happens, and
         you get the shot (and its energy) back."""
@@ -1025,7 +1078,9 @@ class PlayScene(Scene):
         3. A target that is shattered, knocked out of orbit or flung away
            means you win.
         """
+        
         pred, eph, T = self.flight_pred, self.eph, self.T
+        hp_before = float(eph.hp[T])
         while self.shot_tricks:                         # anything right at the end (the hit itself)
             self._pop_trick(self.shot_tricks.pop(0))
         if self.braced:                                 # ...and BOOM
@@ -1172,6 +1227,8 @@ class PlayScene(Scene):
         self.history.append({"n": self.shots_fired, "pred": pred, "lines": summary, "win": bool(win_kind),
                              "t_end": t_out, "t0": pred.params.t0})
         self.hit_target = events.get(T) == "damaged"
+        self.weak_hit = self.hit_target and hp_before - eph.hp[T] < MIN_SHOT_DAMAGE
+
         self._bank_tricks(events.get(T) in ("damaged", "destroyed", "knocked", "unbound"), bool(win_kind))
         if not win_kind:
             # A clean miss is free; a softening-up hit counts half its energy.
@@ -1598,6 +1655,11 @@ class PlayScene(Scene):
     def handle(self, ev):
         app = self.app
 
+        if self._weak_open():
+            if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN):
+                self.weak_hit = False
+            return
+
         if self.help_open:
 
             if ev.type == pygame.KEYDOWN:
@@ -1787,6 +1849,9 @@ class PlayScene(Scene):
     # ----------------------------------------------------------- update
 
     def update(self, dt):
+        if self._weak_open():
+            return
+    
         if self.help_open:
             return
         self._juice_update(dt)
@@ -2005,6 +2070,8 @@ class PlayScene(Scene):
             self._draw_ff_hint(surf)
             self._draw_skip_hint(surf)
         self._draw_pan_hint(surf)
+        if self._weak_open():
+            self._draw_weak_popup(surf)
         if self.paused:
             self._draw_pause(surf)
 

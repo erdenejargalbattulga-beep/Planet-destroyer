@@ -47,6 +47,7 @@ class Explosion:
         return self.age > float(self.life.max()) + 0.2
 
     def update(self, dt: float):
+    
         self.age += dt
         self.p += self.v * dt
         self.v *= math.exp(-1.4 * dt)
