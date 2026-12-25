@@ -193,6 +193,9 @@ class PlayScene(Scene):
         if level_index == 0 and endless is None and not app.save.moon_tutorial_completed:
             app.show_help(lock=True)
         self.is_tutorial = level_index == 0 and endless is None and not app.save.moon_tutorial_completed
+        self.hints_on = endless is None and level_index <= 2     # Moon, Venus, Mars
+        self.hints_done = set()
+        self.ff_learned_now = False
         self.toast = ("", 0.0)
         self.world_t = self.t_launch
         self.overlay_buttons: List[Button] = []
@@ -238,6 +241,7 @@ class PlayScene(Scene):
         self.tutorial = None   
         self.ff_used = 0.0               # simple mode: no step-by-step text
         self.pan_used = False
+        self.mass_used = False
         self.miss_freeze = False
         self.weak_hit = False
         self.miss_done = False
@@ -456,6 +460,7 @@ class PlayScene(Scene):
     def _set_mass(self, m):
         m = float(min(max(m, MASS_RANGE[0]), MASS_RANGE[1]))
         if m != self.mass:
+            self.mass_used = True
             self.mass = m
             self.mass_slider.value = m
             self.mass_unit = pick_unit(m, MASS_REFS, self.mass_unit).key
@@ -703,6 +708,7 @@ class PlayScene(Scene):
         self.play_age = 0.0
         self.flight_t = t0
         self.state = "flight"
+        self.ff_learned_now = False
         # One steady camera for the cruise: launch site, the whole shot path
         # and the target's path over the same time.
         tt = np.linspace(t0, t_end, 60)
@@ -911,9 +917,9 @@ class PlayScene(Scene):
         return sorted(out)
 
     def _miss_should_freeze(self) -> bool:
-        """Tutorial only: the first shot has missed the target -> stop time once."""
+        """Levels 1-3: a missed shot stops time until the player has cancelled once."""
         pred = self.flight_pred
-        return (self.is_tutorial and not self.miss_done
+        return (self.hints_on and not self.miss_done and not self._hint_done("cancel")
                 and not (pred.kind == "hit" and pred.hit_body == self.T)
                 and self.flight_t >= getattr(pred, "t_closest", float("inf")))
     
@@ -930,7 +936,11 @@ class PlayScene(Scene):
         keys = pygame.key.get_pressed()
         boost = 2.0 if (keys[pygame.K_SPACE] or keys[pygame.K_RSHIFT] or keys[pygame.K_LSHIFT]) else 1.0
         if boost > 1.0:
+            before = self.ff_used
             self.ff_used += dt
+            if before < 1.0 <= self.ff_used:          # the moment they learn it
+                self._mark_hint("ff")
+                self.ff_learned_now = True
 
        
         gone = sum(d for a, b, d in self.segments[:self.play_seg]) + self.play_age
@@ -1020,7 +1030,7 @@ class PlayScene(Scene):
             return self.fire_pending
         if self.state != "flight":
             return False
-        if self.is_tutorial:          # в обучении можно всегда
+        if self.is_tutorial or (self.hints_on and not self._hint_done("cancel")):          # в обучении можно всегда
             return True
         total = sum(d for a, b, d in self.segments)
         gone = sum(d for a, b, d in self.segments[:self.play_seg]) + self.play_age
@@ -1038,6 +1048,7 @@ class PlayScene(Scene):
         if self.state != "flight":
             return
         self.shots_left += 1
+        self._mark_hint("cancel")
         self.shots_fired -= 1
         self.energy_spent -= getattr(self, "shot_energy", 0.0)
         self.shot_energy = 0.0
@@ -1059,6 +1070,7 @@ class PlayScene(Scene):
 
     def skip_flight(self):
         if self.state == "flight":
+            self._mark_hint("skip")
             self.flight_t = self.segments[-1][1]
             self.play_seg = len(self.segments)
             self.world_t = self.flight_t
@@ -2094,6 +2106,7 @@ class PlayScene(Scene):
             self._draw_ff_hint(surf)
             self._draw_skip_hint(surf)
         self._draw_pan_hint(surf)
+        self._draw_mass_hint(surf)
         if self._weak_open():
             self._draw_weak_popup(surf)
         if self.paused:
@@ -2102,11 +2115,26 @@ class PlayScene(Scene):
         if self.help_open:
             self._draw_help_overlay(surf)
 
+    def _hint_done(self, name) -> bool:
+        """On the Moon tutorial a hint is 'done' only in this attempt; later levels use the save."""
+        if self.is_tutorial:
+            return name in self.hints_done
+        return self.app.save.hint_seen(name)
+
+    def _mark_hint(self, name):
+        self.hints_done.add(name)
+        self.app.save.mark_hint(name)
+
+    def _flight_progress(self) -> float:
+        """0 at launch .. 1 at the end of the flight."""
+        total = sum(d for a, b, d in self.segments)
+        gone = sum(d for a, b, d in self.segments[:self.play_seg]) + self.play_age
+        return gone / max(total, 1e-9)
+
     def _draw_ff_hint(self, surf):
         """Tutorial: point at SPACE on the first shot until the player has used it."""
-        if not (self.state == "flight" and self.endless is None and self.level_index == 0
-                and self.shots_fired == 1 and self.ff_used < 1.0 and not self.paused
-                and not self.app.save.moon_tutorial_completed):
+        if not (self.hints_on and self.state == "flight" and not self.paused
+                and not self._hint_done("ff") and self.ff_used < 1.0):
             return
         ui = self.app.ui
         t = time.monotonic()
@@ -2126,27 +2154,27 @@ class PlayScene(Scene):
         ui.blit(surf, "HOLD TO FAST FORWARD", (cx, tip - ui.px(58)), "h2", GOLD, True, "midbottom")
 
     def _draw_skip_hint(self, surf):
-        """Tutorial: point at S (skip the flight) on the first shot."""
-        if not (self.state == "flight" and self.endless is None and self.level_index == 0
-                and self.shots_fired == 2 and not self.paused
-                and not self.app.save.moon_tutorial_completed):
+        """Shown on a later flight, after Fast-forward has been learned (never in the same flight)."""
+        if not (self.hints_on and self.state == "flight" and not self.paused and not self.braced
+                and self._hint_done("ff") and not self.ff_learned_now
+                and not self._hint_done("skip") and self._flight_progress() < 0.5):
             return
         ui = self.app.ui
         t = time.monotonic()
         cx = self.cam.rect.centerx
         rad = ui.px(10)
-        key = pygame.Rect(0, 0, ui.px(260), ui.px(54))
+        key = pygame.Rect(0, 0, ui.px(120), ui.px(54))
         key.midbottom = (cx, self.bottom.top - ui.px(24))
         pygame.draw.rect(surf, (70, 84, 130), key.move(0, ui.px(6)), border_radius=rad)
-        cap = key.move(0, (int(t * 2) % 2) * ui.px(4))       # looks pressed every half second
+        cap = key.move(0, (int(t * 2) % 2) * ui.px(4))
         pygame.draw.rect(surf, (28, 36, 70), cap, border_radius=rad)
         pygame.draw.rect(surf, GOLD, cap, ui.px(3), border_radius=rad)
         ui.blit(surf, "S", cap.center, "h2", GOLD, True, "center")
         tip = key.top - ui.px(10) + math.sin(t * 5) * ui.px(7)
         pygame.draw.line(surf, GOLD, (cx, tip - ui.px(46)), (cx, tip - ui.px(12)), ui.px(8))
         pygame.draw.polygon(surf, GOLD, [(cx, tip), (cx - ui.px(18), tip - ui.px(20)),
-                                                 (cx + ui.px(18), tip - ui.px(20))])
-        ui.blit(surf, "PRESS S TO SKIP", (cx, tip - ui.px(58)), "body", GOLD, True, "midbottom")
+                                         (cx + ui.px(18), tip - ui.px(20))])
+        ui.blit(surf, "PRESS S TO SKIP THE FLIGHT", (cx, tip - ui.px(58)), "h2", GOLD, True, "midbottom")
 
     def _draw_pan_hint(self, surf):
         """Tutorial: show that right-click + drag moves the map (before the first shot)."""
@@ -2178,6 +2206,33 @@ class PlayScene(Scene):
                                              (x0, card.y + ui.px(40)), (x0, card.y + ui.px(76))])
         ui.blit(surf, "RIGHT-CLICK + DRAG TO MOVE THE MAP", (cx, card.bottom - ui.px(16)),
                 "h2", GOLD, True, "midbottom")
+
+    def _draw_mass_hint(self, surf):
+        """Point at the mass slider (heavier = harder hit): on the Moon after
+        the map step, and on Venus and Mars straight away."""
+        moon = self.is_tutorial and self.pan_used
+        venus_or_mars = self.endless is None and self.level_index in (1, 2)
+        if not (moon or venus_or_mars):
+            return
+        if not (self.state == "aim" and self.shots_fired == 0
+                and not self.mass_used and not self.paused):
+            return
+        ui = self.app.ui
+        t = time.monotonic()
+        s = self.mass_slider.rect
+        frame = pygame.Rect(s.x - ui.px(16), self.bottom.y + ui.px(6),
+                            s.w + ui.px(32), self.bottom.h - ui.px(12))
+        pulse = 0.5 + 0.5 * math.sin(t * 6.0)
+        col = tuple(int(g + (255 - g) * 0.5 * pulse) for g in GOLD)
+        pygame.draw.rect(surf, col, frame, ui.px(4), border_radius=ui.px(10))
+        cx = s.centerx
+        tip = frame.top - ui.px(12) + math.sin(t * 5) * ui.px(7)
+        pygame.draw.line(surf, GOLD, (cx, tip - ui.px(46)), (cx, tip - ui.px(12)), ui.px(8))
+        pygame.draw.polygon(surf, GOLD, [(cx, tip), (cx - ui.px(18), tip - ui.px(20)),
+                                         (cx + ui.px(18), tip - ui.px(20))])
+        ui.blit(surf, "but it scores fewer points", (cx, tip - ui.px(56)), "small", DIM, False, "midbottom")
+        ui.blit(surf, "HEAVIER = HITS HARDER", (cx, tip - ui.px(78)), "h2", GOLD, True, "midbottom")
+        ui.blit(surf, "TRY THE MASS SLIDER!", (cx, tip - ui.px(112)), "h1", GOLD, True, "midbottom")
 
     def _draw_miss_hint(self, surf):
         """Tutorial: the shot missed and time is stopped -> point at CANCEL SHOT."""
@@ -2552,21 +2607,7 @@ class PlayScene(Scene):
             ui.blit(surf, "LET GO TO SHOOT", (cx, b.y + ui.px(48)), "h1", GOLD, True, "midtop")
         ui.blit(surf, "Longer pull = faster shot.  Heavy hits harder, but scores less.",
                 (cx, b.bottom - ui.px(26)), "small", DIM, anchor="midtop")
-                # обучение: подсвечиваем массу, пока игрок её не менял
-        if self._is_tutorial() and self.mass == 1e20:
-            t = time.monotonic()
-            pulse = 0.5 + 0.5 * math.sin(t * 6)
-            col = lerp_color(GOLD, (255, 255, 255), pulse * 0.6)
-
-            frame = pygame.Rect(s.x - ui.px(14), b.y + ui.px(6), s.w + ui.px(28), b.h - ui.px(12))
-            pygame.draw.rect(surf, col, frame, ui.px(3 + 2 * pulse), border_radius=ui.px(10))
-
-            x = s.centerx                                    # стрелка над ползунком
-            tip = b.top - ui.px(6) + math.sin(t * 5) * ui.px(6)
-            pygame.draw.polygon(surf, col, [(x, tip), (x - ui.px(18), tip - ui.px(22)),
-                                            (x + ui.px(18), tip - ui.px(22))])
-            ui.blit(surf, "TRY CHANGING THE MASS!", (x, tip - ui.px(28)),
-                    "h2", col, True, "midbottom")
+       
 
     def _draw_sling(self, surf):
         """The rubber band from the launch site while you pull, or a small

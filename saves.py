@@ -108,7 +108,9 @@ class SaveData:
                         "last_level_index": int(
                             item.get("last_level_index", 0)
                         ),
-                        "endless_best": _clean_endless(item.get("endless_best"))
+                        "endless_best": _clean_endless(item.get("endless_best")
+                        ),                        
+                        "hints": dict(item.get("hints", {})) if isinstance(item.get("hints", {}), dict) else {},
                     }
 
                     self.profiles.append(profile)
@@ -257,6 +259,16 @@ class SaveData:
 
         if profile is not None:
             profile["moon_tutorial_completed"] = True
+            self.save()
+
+    def hint_seen(self, name):
+        profile = self.active_profile
+        return bool(profile and profile.get("hints", {}).get(name))
+
+    def mark_hint(self, name):
+        profile = self.active_profile
+        if profile is not None and not profile.setdefault("hints", {}).get(name):
+            profile["hints"][name] = True
             self.save()
 
     def profile_total_stars(self, profile):

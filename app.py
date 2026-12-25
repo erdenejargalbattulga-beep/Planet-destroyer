@@ -186,7 +186,7 @@ class App:
             except Exception as exc:
                 self._report(exc)
             pygame.display.flip()
-            self.sounds.music(0.0 if isinstance(self.scene, PlayScene) else 0.25)
+            self.sounds.music(0.12 if isinstance(self.scene, PlayScene) else 0.25)
             frames += 1
             if max_frames and frames >= max_frames:
                 break
