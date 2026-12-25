@@ -378,8 +378,9 @@ class TitleScene(Scene):
         self.splash = random.choice(SPLASHES)
         self.focus = 0
         self.buttons = [
-         MenuButton("CONTINUE", lambda: app.show_profiles(), primary=True),
-        MenuButton("NEW GAME", lambda: app.show_new_player()),
+        
+        MenuButton("NEW GAME", lambda: app.show_new_player(), primary=True),
+        MenuButton("CONTINUE", lambda: app.show_profiles()),
         MenuButton("SCOREBOARD", lambda: app.show_scoreboard()),
         MenuButton("HOW TO PLAY", lambda: app.show_help()),
         MenuButton("QUIT", app.quit),

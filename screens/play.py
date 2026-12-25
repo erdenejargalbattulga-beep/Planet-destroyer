@@ -2528,6 +2528,21 @@ class PlayScene(Scene):
             ui.blit(surf, "LET GO TO SHOOT", (cx, b.y + ui.px(48)), "h1", GOLD, True, "midtop")
         ui.blit(surf, "Longer pull = faster shot.  Heavy hits harder, but scores less.",
                 (cx, b.bottom - ui.px(26)), "small", DIM, anchor="midtop")
+                # обучение: подсвечиваем массу, пока игрок её не менял
+        if self._is_tutorial() and self.mass == 1e20:
+            t = time.monotonic()
+            pulse = 0.5 + 0.5 * math.sin(t * 6)
+            col = lerp_color(GOLD, (255, 255, 255), pulse * 0.6)
+
+            frame = pygame.Rect(s.x - ui.px(14), b.y + ui.px(6), s.w + ui.px(28), b.h - ui.px(12))
+            pygame.draw.rect(surf, col, frame, ui.px(3 + 2 * pulse), border_radius=ui.px(10))
+
+            x = s.centerx                                    # стрелка над ползунком
+            tip = b.top - ui.px(6) + math.sin(t * 5) * ui.px(6)
+            pygame.draw.polygon(surf, col, [(x, tip), (x - ui.px(18), tip - ui.px(22)),
+                                            (x + ui.px(18), tip - ui.px(22))])
+            ui.blit(surf, "TRY CHANGING THE MASS!", (x, tip - ui.px(28)),
+                    "h2", col, True, "midbottom")
 
     def _draw_sling(self, surf):
         """The rubber band from the launch site while you pull, or a small
@@ -2582,6 +2597,9 @@ class PlayScene(Scene):
         pygame.draw.arc(surf, (50, 58, 90), rect, math.pi / 2, math.pi / 2 + 2 * math.pi * 0.999, ui.px(3))
         if f > 0.01:
             pygame.draw.arc(surf, col, rect, math.pi / 2, math.pi / 2 + 2 * math.pi * f, ui.px(4))
+
+
+        
 
     def _draw_target_damage(self, surf, scr):
         """Cracks and scorch on a wounded target."""

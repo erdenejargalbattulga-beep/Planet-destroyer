@@ -23,6 +23,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -105,11 +106,11 @@ def _baseline(eph: Ephemeris, lv: Level, deadline: float):
     local = np.array([w[0] * u[0] + w[1] * u[1], -w[0] * u[1] + w[1] * u[0]])
     return local / (np.hypot(*local) or 1.0), max(p.v_entry, 500.0)
 
-
+CORE_SCALE = 0.6
 def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: float,
            approach: np.ndarray, strength: float) -> List[Obstacle]:
     """Lay out the obstacles of sector n (all distances in the target's frame)."""
-    theta = min(1.6, 0.75 + 0.09 * n) * strength      # bend at ~2 H, radians (40 deg+ from sector 1)
+    theta =min(1.2, 0.45 + 0.07 * n) * strength      # bend at ~2 H, radians (40 deg+ from sector 1)
     gm0 = theta * H * v * v
     t_cross = H / v
     r_max = max(2.6 * H, min(8.0 * H, 0.55 * a_par))
@@ -118,7 +119,7 @@ def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: 
     spots: List[Tuple[np.ndarray, float]] = []          # (centre, keep-out radius)
 
     def free(c: np.ndarray, keep: float) -> bool:
-        if np.hypot(*c) < 1.9 * H + keep:
+        if np.hypot(*c) < 2.5 * H + keep:
             return False
         if T == MOON and np.hypot(*(c - parent_at)) < 0.9 * H + keep:
             return False                                 # keep Earth (the launch pad) clear
@@ -128,7 +129,7 @@ def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: 
         for i in range(tries):
             if near is not None and i < tries // 2:
                 ang = math.atan2(near[1], near[0]) + rng.normal(0, 0.25)
-                d = rng.uniform(2.4, 3.4) * H + keep
+                d = rng.uniform(3.0, 4.2) * H + keep
             else:
                 ang = rng.uniform(-math.pi, math.pi)
                 d = rng.uniform(2.2 * H + keep, max(2.3 * H + keep, r_max))
@@ -141,7 +142,7 @@ def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: 
     def add(kind: str, near: Optional[np.ndarray] = None) -> None:
         spin = rng.choice([-1.0, 1.0])
         if kind == "well":
-            core = rng.uniform(0.18, 0.3) * H
+            core = rng.uniform(0.12, 0.2) * H
             c = place(core + 0.3 * H, near)
             if c is not None:
                 items.append(Obstacle("well", c[0], c[1], gm0 * rng.uniform(0.9, 1.4), core=core,
@@ -152,8 +153,8 @@ def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: 
                 items.append(Obstacle("repulsor", c[0], c[1], -1.8 * gm0 * rng.uniform(0.85, 1.2),
                                       soft=0.4 * H))
         elif kind == "sentinel":
-            core = 0.2 * H
-            rad = rng.uniform(1.6, 2.4) * H
+            core = 0.14 * H
+            rad = rng.uniform(2.2, 3.0) * H
             period = rng.uniform(5.0, 10.0) * t_cross
             items.append(Obstacle("sentinel", 0.0, 0.0, 0.9 * gm0, core=core, soft=0.05 * H, radius=rad,
                                   omega=spin * 2 * math.pi / period, phase=rng.uniform(0, 2 * math.pi)))
@@ -164,7 +165,7 @@ def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: 
                 om = spin * 2 * math.pi / (rng.uniform(3.0, 5.0) * t_cross)
                 ph = rng.uniform(0, 2 * math.pi)
                 for k in range(2):
-                    items.append(Obstacle("twin", c[0], c[1], 0.7 * gm0, core=0.17 * H, soft=0.05 * H,
+                    items.append(Obstacle("twin", c[0], c[1], 0.7 * gm0, core=0.12 * H, soft=0.05 * H,
                                           radius=rad, omega=om, phase=ph + k * math.pi))
         elif kind == "mine":
             # A curved line of mines across the way in.
@@ -186,14 +187,14 @@ def _build(n: int, rng: np.random.Generator, T: int, H: float, v: float, a_par: 
     first = blockers[-1] if n == UNLOCK.get(blockers[-1], 0) else str(rng.choice(blockers))
     add(first, near=approach)
     # 2. The sector's other obstacles: something new gets shown off first.
-    extra = 1 + min(4, (n - 1) // 2)
+    extra = min(3, (n - 1) // 2)
     new = [k for k, s in UNLOCK.items() if s == n and k != first]
     picks = new + [str(rng.choice(pool)) for _ in range(extra - len(new))]
     for kind in picks:
         if kind == "sentinel" and any(o.kind == "sentinel" for o in items):
             kind = "well"
         add(kind, near=approach if rng.random() < 0.35 else None)
-    return items
+    return [replace(o, core=o.core * CORE_SCALE) for o in items]
 
 
 def generate_sector(n: int, run_seed: int, max_attempts: int = 3) -> Sector:
