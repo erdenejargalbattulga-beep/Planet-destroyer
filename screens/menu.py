@@ -378,12 +378,13 @@ class TitleScene(Scene):
         self.splash = random.choice(SPLASHES)
         self.focus = 0
         self.buttons = [
-         MenuButton("CONTINUE", lambda: app.show_profiles(), primary=True),
-        MenuButton("NEW GAME", lambda: app.show_new_player()),
-        MenuButton("SCOREBOARD", lambda: app.show_scoreboard()),
-        MenuButton("HOW TO PLAY", lambda: app.show_help()),
-        MenuButton("QUIT", app.quit),
+            MenuButton("NEW GAME", lambda: app.show_new_player(), primary=True),
+            MenuButton("CONTINUE", lambda: app.show_profiles()),
+            MenuButton("SCOREBOARD", lambda: app.show_scoreboard()),
+            MenuButton("HOW TO PLAY", lambda: app.show_help()),
+            MenuButton("QUIT", app.quit),
         ]
+        
         self.layout()
 
     def layout(self):
@@ -520,7 +521,10 @@ class ProfileSelectScene(Scene):
         top = ui.px(160)
         row_h = ui.px(105)
         bw = ui.px(520)
-        bx = r.centerx - bw // 2
+        bx = r.centerx - bw // 2        
+        self.visible_count = max(1, (r.bottom - ui.px(110) - top) // row_h)
+        max_scroll = max(0, len(profiles) - self.visible_count)
+        self.scroll = max(0, min(self.scroll, max_scroll))
         self.visible_count = max(1, (r.bottom - ui.px(110)))
 
         bw, del_w, gap = ui.px(520), ui.px(50), ui.px(10)

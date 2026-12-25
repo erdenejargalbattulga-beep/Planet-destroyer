@@ -118,8 +118,8 @@ class App:
     def quit(self):
         self.running = False
 
-    def show_help(self):
-        self.help = HelpOverlay(self)
+    def show_help(self, lock=False):
+        self.help = HelpOverlay(self, lock)
 
     def toggle_fullscreen(self):
         try:

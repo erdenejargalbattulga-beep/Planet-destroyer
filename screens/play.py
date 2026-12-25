@@ -191,7 +191,7 @@ class PlayScene(Scene):
         self.help_open = False
 
         if level_index == 0 and endless is None and not app.save.moon_tutorial_completed:
-            app.show_help()
+            app.show_help(lock=True)
         self.is_tutorial = level_index == 0 and endless is None and not app.save.moon_tutorial_completed
         self.toast = ("", 0.0)
         self.world_t = self.t_launch
@@ -582,6 +582,9 @@ class PlayScene(Scene):
 
     def fire(self):
         if self.state != "aim":
+            return
+        if self.is_tutorial and not self.pan_used:
+            self._toast("First, right-click and drag to move the map!", 3)
             return
         if self.focus is not None:
             self._commit_focus()
@@ -1736,6 +1739,18 @@ class PlayScene(Scene):
             return
         self._map_mouse(ev)
 
+    def _try_restart(self):
+        """R twice within 2 seconds restarts the level (the first press asks)."""
+        now = time.monotonic()
+        if now - getattr(self, "_restart_asked", -9.0) < 2.0:
+            if self.endless is not None:
+                self.app.play_endless()          # a fresh run
+            else:
+                self.app.play(self.level_index)
+        else:
+            self._restart_asked = now
+            self._toast("Press R again to restart the level.", 2)
+
     def _key(self, ev):
         k = ev.key
         mods = pygame.key.get_mods()
@@ -1748,6 +1763,12 @@ class PlayScene(Scene):
 
         elif k in (pygame.K_h, pygame.K_F1):
             self.open_help()
+
+        elif k in (pygame.K_h, pygame.K_F1):
+            self.open_help()
+
+        elif k == pygame.K_r:
+            self._try_restart()
 
         elif k == pygame.K_1:
             self.view_overview()
@@ -1806,6 +1827,9 @@ class PlayScene(Scene):
         sling = getattr(self, "sling", None)
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.state == "aim" \
                 and not self.fire_pending and not self.placing:      # placing: the click puts the station down
+            if self.is_tutorial and not self.pan_used:
+                self._toast("First, right-click and drag to move the map!", 3)
+                return
             self.sling = ev.pos
             self.sling_pos = ev.pos
             return
