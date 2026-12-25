@@ -486,142 +486,118 @@ class TitleScene(Scene):
 
 # This Is For The Level Select
 
+def draw_crown(surf, x, y, s):
+    pts = [(x - s, y + s * 0.6), (x - s, y - s * 0.6), (x - s * 0.5, y),
+           (x, y - s), (x + s * 0.5, y), (x + s, y - s * 0.6), (x + s, y + s * 0.6)]
+    pygame.draw.polygon(surf, GOLD, pts)
+
+
 class ProfileSelectScene(Scene):
     def __init__(self, app):
         super().__init__(app)
         self.bg = get_background()
         self.scroll = 0
+        self.last_scroll = 0          # когда прокручивали в последний раз
+        self.visible_count = 1
         self.rows = []
-
-        self.back = Button(
-            "BACK",
-            lambda: app.show_title(),
-            "ghost",
-            hint="Esc"
-        )
-
+        self.back = Button("BACK", lambda: app.show_title(), "ghost", hint="Esc")
         self.layout()
+
+    def _sorted_profiles(self):
+        return sorted(self.app.save.profiles,
+                      key=self.app.save.profile_best_score, reverse=True)
 
     def layout(self):
         ui = self.app.ui
         r = self.app.screen.get_rect()
-        self.rows = []
-
         self.back.rect = pygame.Rect(ui.px(24), ui.px(24), ui.px(120), ui.px(40))
-        profiles = self.app.save.profiles
-        top = ui.px(160)
-        row_h = ui.px(105)
-        bw = ui.px(520)
-        bx = r.centerx - bw // 2
-        self.visible_count = max(1, (r.bottom - ui.px(110)))
 
-        del_w = ui.px(50)
-        gap = ui.px(10)
-        cont_w = bw - del_w - gap
+        profiles = self._sorted_profiles()
+        top, row_h = ui.px(160), ui.px(105)
+        self.visible_count = max(1, (r.h - top - ui.px(80)) // row_h)    # сколько строк влезает
+        max_scroll = max(0, len(profiles) - self.visible_count)
+        self.scroll = max(0, min(self.scroll, max_scroll))               # не даём уехать за край
 
-        for i, profile in enumerate(profiles):
-            visible_i = i - self.scroll
-
-            if not 0 <= visible_i < self.visible_count:
-                continue
-
-            y = top + visible_i * row_h
-
-            button = MenuButton(
-                f"CONTINUE  -  {profile['name']}",
-                lambda pid=profile["id"]: self.app.continue_profile(pid),
-                primary=(profile["id"] == self.app.save.active_profile_id)
-            )
+        bw, del_w, gap = ui.px(520), ui.px(50), ui.px(10)
+        bx, cont_w = r.centerx - bw // 2, bw - del_w - gap
+        self.rows = []
+        shown = profiles[self.scroll:self.scroll + self.visible_count]
+        for i, profile in enumerate(shown):
+            y = top + i * row_h
+            button = MenuButton(f"CONTINUE  -  {profile['name']}",
+                                lambda pid=profile["id"]: self.app.continue_profile(pid),
+                                primary=(profile["id"] == self.app.save.active_profile_id))
             button.rect = pygame.Rect(bx, y, cont_w, ui.px(50))
-
-            del_button = MenuButton(
-                "X",
-                lambda pid=profile["id"]: self.delete_profile(pid)
-            )
-            del_button.rect = pygame.Rect(bx + cont_w + gap, y, del_w, ui.px(50))
-
-            self.rows.append((button, del_button, profile, y))
+            delete = MenuButton("X", lambda pid=profile["id"]: self.delete_profile(pid))
+            delete.rect = pygame.Rect(bx + cont_w + gap, y, del_w, ui.px(50))
+            self.rows.append((button, delete, profile, y))
 
     def delete_profile(self, pid):
-        self.app.save.delete_profile(pid)  # Make sure this method exists in your save file (see Step 2)
-        self.scroll = max(0, min(self.scroll, len(self.app.save.profiles) - self.visible_count))
+        self.app.save.delete_profile(pid)
         self.layout()
 
     def handle(self, ev):
         if self.back.handle(ev, self.app):
             return
-
         if ev.type == pygame.MOUSEWHEEL:
-            self.scroll -= ev.y
-            self.layout()
+            now = pygame.time.get_ticks()
+            if ev.y != 0 and now - self.last_scroll > 150:    # не чаще одной строки в 0.15 с
+                self.last_scroll = now
+                self.scroll += -1 if ev.y > 0 else 1
+                self.layout()
             return
-
         if ev.type == pygame.MOUSEMOTION:
-            for button, del_button, profile, y in self.rows:
+            for button, delete, profile, y in self.rows:
                 button.target = button.rect.collidepoint(ev.pos)
-                del_button.target = del_button.rect.collidepoint(ev.pos)
-
-        for button, del_button, profile, y in self.rows:
-            if button.handle(ev, self.app):
+                delete.target = delete.rect.collidepoint(ev.pos)
+        for button, delete, profile, y in self.rows:
+            if button.handle(ev, self.app) or delete.handle(ev, self.app):
                 return
-            if del_button.handle(ev, self.app):
-                return
-
-        if ev.type == pygame.KEYDOWN:
-            if ev.key == pygame.K_ESCAPE:
-                self.app.show_title()
+        if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
+            self.app.show_title()
 
     def update(self, dt):
         self.bg.update(dt)
-
-        for button, del_button, profile, y in self.rows:
+        for button, delete, profile, y in self.rows:
             button.update(dt)
-            del_button.update(dt)
+            delete.update(dt)
 
     def draw(self, surf):
         ui = self.app.ui
         r = surf.get_rect()
-
         self.bg.draw(surf)
         surf.blit(_shade(r.size), (0, 0))
+        spaced(ui, surf, "PLAYER PROFILES", (r.centerx, ui.px(90)),
+               "h1", TEXT, True, 5, anchor="center")
 
-        spaced(
-            ui, surf, "PLAYER PROFILES",
-            (r.centerx, ui.px(90)),
-            "h1", TEXT, True, 5, anchor="center"
-        )
+        if not self.rows:
+            ui.blit(surf, "No players yet. Choose NEW GAME to create one.",
+                    (r.centerx, r.centery), "body", DIM, anchor="center")
 
-        if not self.app.save.profiles:
-            ui.blit(
-                surf,
-                "No players yet. Choose NEW GAME to create one.",
-                (r.centerx, r.centery),
-                "body", DIM, anchor="center"
-            )
-
-        for button, del_button, profile, y in self.rows:
+        for i, (button, delete, profile, y) in enumerate(self.rows):
             button.draw(surf, ui)
-            del_button.draw(surf, ui)
-
+            delete.draw(surf, ui)
             stars = self.app.save.profile_total_stars(profile)
             score = self.app.save.profile_best_score(profile)
-
-            ui.blit(
-                surf,
-                f"{stars} / {3 * len(LEVELS)} stars    Best score: {score:,}",
-                (button.rect.x + ui.px(16), y + ui.px(65)),
-                "tiny", DIM
-            )
+            x = button.rect.x + ui.px(16)
+            draw_star(surf, (x + ui.px(6), y + ui.px(68)), ui.px(8), True)
+            ui.blit(surf, f"{stars} / {3 * len(LEVELS)}     Best score: {score:,}",
+                    (x + ui.px(22), y + ui.px(68)), "body", GOLD, True, "midleft")
+            if self.scroll + i == 0 and score > 0:            # корона лидеру
+                draw_crown(surf, button.rect.x - ui.px(34), button.rect.centery, ui.px(18))
 
         if len(self.app.save.profiles) > self.visible_count:
-            ui.blit(
-                surf,
-                "Scroll to see more players",
-                (r.centerx, r.bottom - ui.px(55)),
-                "tiny", FAINT, anchor="center"
-            )
-
+            ui.blit(surf, "Scroll to see more players",
+                    (r.centerx, r.bottom - ui.px(40)), "tiny", FAINT, anchor="center")
         self.back.draw(surf, ui)
+
+
+    
+
+
+
+   
+
 
 
 class NewPlayerScene(Scene):
