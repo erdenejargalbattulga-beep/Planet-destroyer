@@ -378,8 +378,8 @@ class TitleScene(Scene):
         self.splash = random.choice(SPLASHES)
         self.focus = 0
         self.buttons = [
-         MenuButton("CONTINUE", lambda: app.show_profiles(), primary=True),
-        MenuButton("NEW GAME", lambda: app.show_new_player()),
+        MenuButton("NEW GAME", lambda: app.show_new_player(), primary=True),
+        MenuButton("CONTINUE", lambda: app.show_profiles()),
         MenuButton("SCOREBOARD", lambda: app.show_scoreboard()),
         MenuButton("HOW TO PLAY", lambda: app.show_help()),
         MenuButton("QUIT", app.quit),
@@ -470,6 +470,12 @@ class TitleScene(Scene):
                                             line_y - ui.px(34))))
         for b in self.buttons:
             b.draw(surf, ui)
+        if not self.app.save.profiles:
+            b = self.buttons[0]
+            pulse = 0.5 + 0.5 * math.sin(self.age * 5.0)
+            col = tuple(int(g + (255 - g) * 0.4 * pulse) for g in GOLD)
+            ui.blit(surf, "<  START HERE", (b.rect.right + ui.px(18) + int(6 * pulse), b.rect.centery),
+                    "h2", col, True, "midleft")
 
         stars = self.app.save.total_stars()
         fy = r.bottom - ui.px(34)
@@ -512,7 +518,9 @@ class ProfileSelectScene(Scene):
         row_h = ui.px(105)
         bw = ui.px(520)
         bx = r.centerx - bw // 2
-        self.visible_count = max(1, (r.bottom - ui.px(110)))
+        self.visible_count = max(1, (r.bottom - ui.px(110) - top) // row_h)
+        max_scroll = max(0, len(profiles) - self.visible_count)
+        self.scroll = max(0, min(self.scroll, max_scroll))
 
         del_w = ui.px(50)
         gap = ui.px(10)
